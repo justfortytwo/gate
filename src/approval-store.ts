@@ -10,6 +10,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { withFileLock, type FileLockOptions } from './file-lock.js';
 
 /**
  * Where the PreToolUse hook keeps its approvals for a project: GATE_APPROVALS
@@ -160,11 +161,21 @@ export class InMemoryApprovalStore implements ApprovalStore {
  * current state. Survives across separate one-shot hook processes, which is what a
  * PreToolUse hook needs (stage on turn N, consume on turn N+1). Approvals are
  * recorded out of band by appending a decision line (or via setDecisionByToolUseId
- * from a companion tool). This is intentionally simple and single-writer; a
- * concurrent multi-writer host should supply a transactional store instead.
+ * from a companion tool). Safe for several processes at once (hook calls, a chat
+ * bridge, the CLI): every operation holds `<file>.lock` for its whole read or
+ * read-modify-write, so a one-shot is consumed exactly once and a decision never
+ * overwrites a record staged meanwhile. A lock that cannot be taken in time throws
+ * FileLockTimeoutError (the hook turns that into a deny).
  */
 export class JsonlApprovalStore implements ApprovalStore {
-  constructor(private readonly filePath: string) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly lock: FileLockOptions = {},
+  ) {}
+
+  private locked<T>(fn: () => T): T {
+    return withFileLock(this.filePath, fn, this.lock);
+  }
 
   private readAll(): PendingApproval[] {
     if (!existsSync(this.filePath)) return [];
@@ -197,7 +208,7 @@ export class JsonlApprovalStore implements ApprovalStore {
   async addPending(input: AddPendingInput): Promise<string> {
     const id = nextId();
     const ts = nowIso();
-    this.append({
+    this.locked(() => this.append({
       id,
       tool: input.tool,
       target: input.target,
@@ -208,15 +219,19 @@ export class JsonlApprovalStore implements ApprovalStore {
       status: 'pending',
       created_at: ts,
       updated_at: ts,
-    });
+    }));
     return id;
   }
 
   async getByToolUseId(toolUseId: string): Promise<PendingApproval | undefined> {
-    return this.readAll().find((r) => r.tool_use_id === toolUseId);
+    return this.locked(() => this.readAll().find((r) => r.tool_use_id === toolUseId));
   }
 
   async markExecutedByToolUseId(toolUseId: string): Promise<boolean> {
+    return this.locked(() => this.consumeApproved(toolUseId));
+  }
+
+  private consumeApproved(toolUseId: string): boolean {
     const rows = this.readAll();
     const row = rows.find((r) => r.tool_use_id === toolUseId);
     if (!row || row.status !== 'approved') return false;
@@ -227,16 +242,18 @@ export class JsonlApprovalStore implements ApprovalStore {
   }
 
   async setDecisionByToolUseId(toolUseId: string, status: 'approved' | 'denied', _by?: string): Promise<boolean> {
-    const rows = this.readAll();
-    const row = rows.find((r) => r.tool_use_id === toolUseId);
-    if (!row || !canDecide(row.status, status)) return false;
-    row.status = status;
-    row.updated_at = nowIso();
-    this.writeAll(rows);
-    return true;
+    return this.locked(() => {
+      const rows = this.readAll();
+      const row = rows.find((r) => r.tool_use_id === toolUseId);
+      if (!row || !canDecide(row.status, status)) return false;
+      row.status = status;
+      row.updated_at = nowIso();
+      this.writeAll(rows);
+      return true;
+    });
   }
 
   async list(): Promise<PendingApproval[]> {
-    return this.readAll();
+    return this.locked(() => this.readAll());
   }
 }

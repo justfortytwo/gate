@@ -49,6 +49,8 @@ export type {
   PendingApproval,
   AddPendingInput,
 } from './approval-store.js';
+export { FileLockTimeoutError } from './file-lock.js';
+export type { FileLockOptions } from './file-lock.js';
 
 // --- bash allowlist ---
 export {
