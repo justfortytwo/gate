@@ -17,11 +17,14 @@
 //                          (default: rules/bash-allowlist.jsonl)
 //   GATE_APPROVALS         path to the durable one-shot approval store JSONL
 //                          (default: .gate/approvals.jsonl)
+//   GATE_LOCK_TIMEOUT_MS   how long to wait for the store's lock before denying
+//                          (default: 5000)
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { loadManifest, decide, type Decision } from './gate.js';
 import { JsonlApprovalStore, approvalsPath } from './approval-store.js';
+import { FileLockTimeoutError } from './file-lock.js';
 
 type Permission = Decision['permission'];
 
@@ -60,7 +63,9 @@ async function main(): Promise<void> {
       : undefined; // undefined -> gate uses its default (<root>/rules/bash-allowlist.jsonl)
 
     const m = loadManifest(manifestPath);
-    const store = new JsonlApprovalStore(approvalsPath(root));
+    const store = new JsonlApprovalStore(approvalsPath(root), {
+      timeoutMs: Number(process.env.GATE_LOCK_TIMEOUT_MS) || 5000,
+    });
 
     const d = await decide(m, {
       toolName: evt.tool_name,
@@ -74,6 +79,10 @@ async function main(): Promise<void> {
 
     emit(d.permission, d.reason);
   } catch (e: any) {
+    if (e instanceof FileLockTimeoutError) {
+      emit('deny', `gate error (fail-closed): approval store is locked (${e.lockPath})`);
+      return;
+    }
     emit('deny', `gate error (fail-closed): ${e?.message ?? String(e)}`);
   }
 }

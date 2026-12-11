@@ -62,6 +62,7 @@ event's `cwd`):
 | `GATE_MANIFEST` | `.claude/policy/capabilities.toml` | capability manifest TOML |
 | `GATE_BASH_ALLOWLIST` | `rules/bash-allowlist.jsonl` | bash allowlist JSONL |
 | `GATE_APPROVALS` | `.gate/approvals.jsonl` | durable one-shot approval store; `approvalsPath(root, env?)` returns the resolved path for integrations that record decisions |
+| `GATE_LOCK_TIMEOUT_MS` | `5000` | how long a call waits for the approval store's lock (`<store>.lock`, shared by every process that uses the store) before it is denied |
 | `GATE_ACTOR` | `agent` | label recorded as the actor in the audit log |
 
 ## Use as a hook without the plugin

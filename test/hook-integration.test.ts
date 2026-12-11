@@ -91,6 +91,18 @@ describe('gate-hook (subprocess)', () => {
     expect(hook(evt({ tool_name: 'mcp__messaging__send', tool_input: { to: 'y' }, tool_use_id: 'tu_y' }, dir), dir).permissionDecision).toBe('deny');
   });
 
+  it('hook denies when the store lock cannot be taken', () => {
+    const dir = newProject();
+    mkdirSync(join(dir, '.gate'), { recursive: true });
+    writeFileSync(join(dir, '.gate', 'approvals.jsonl.lock'), '999999 0'); // a fresh holder
+    const started = Date.now();
+    const d = hook(evt({ tool_name: 'mcp__messaging__send', tool_input: { to: 'x' }, tool_use_id: 'tu_l' }, dir), dir,
+      { GATE_LOCK_TIMEOUT_MS: '100' });
+    expect(d.permissionDecision).toBe('deny');
+    expect(d.permissionDecisionReason).toContain('lock');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it('fails CLOSED: a missing manifest denies rather than leaking', () => {
     const dir = newProject();
     const d = hook(evt({ tool_name: 'mcp__messaging__send', tool_use_id: 'tu_z' }, dir), dir, { GATE_MANIFEST: 'does-not-exist.toml' });
