@@ -92,12 +92,22 @@ describe('JsonlApprovalStore — durability', () => {
     const rows = await store.list();
     expect(rows.map((r) => r.tool_use_id)).toEqual(['tu_ok']);
   });
+  it('a record staged after a torn last line is kept', async () => {
+    const file = tmpFile();
+    const store = new JsonlApprovalStore(file);
+    await store.addPending({ tool: 'X', target: 't', payload: {}, tier: 'external', tool_use_id: 'tu_a' });
+    const { appendFileSync } = await import('node:fs');
+    appendFileSync(file, '{"id":"pa_torn","tool":'); // a writer died mid-append: no newline
+    await store.addPending({ tool: 'X', target: 't', payload: {}, tier: 'external', tool_use_id: 'tu_b' });
+    expect((await store.list()).map((r) => r.tool_use_id).sort()).toEqual(['tu_a', 'tu_b']);
+  });
+
   it('list waits for the lock', async () => {
     const file = tmpFile();
     const { writeFileSync, unlinkSync } = await import('node:fs');
     const { FileLockTimeoutError } = await import('../src/file-lock.js');
     const store = new JsonlApprovalStore(file, { timeoutMs: 50 });
-    writeFileSync(`${file}.lock`, '999999 0');
+    writeFileSync(`${file}.lock`, `${process.pid} someone-else`);
     await expect(store.list()).rejects.toBeInstanceOf(FileLockTimeoutError);
     unlinkSync(`${file}.lock`);
     await expect(store.list()).resolves.toEqual([]);

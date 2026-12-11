@@ -52,6 +52,26 @@ describe('JsonlApprovalStore across processes', () => {
     expect((await store.getByToolUseId('tu_1'))!.status).toBe('executed');
   }, 60_000);
 
+  it('processes racing to break one abandoned lock never overlap', async () => {
+    const file = tmpFile();
+    const { writeFileSync, readFileSync, utimesSync } = await import('node:fs');
+    writeFileSync(`${file}.lock`, `${process.pid} long-gone`);
+    const old = (Date.now() - 120_000) / 1000;
+    utimesSync(`${file}.lock`, old, old);
+    const counter = `${file}.count`;
+    writeFileSync(counter, '0');
+    const LOCK = pathToFileURL(join(ROOT, 'dist', 'file-lock.js')).href;
+    await Promise.all(Array.from({ length: 12 }, () => child(file, `
+const { withFileLock } = await import(${JSON.stringify(LOCK)});
+const { readFileSync, writeFileSync } = await import('node:fs');
+withFileLock(${JSON.stringify(file)}, () => {
+  const n = Number(readFileSync(${JSON.stringify(counter)}, 'utf8'));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // widen the window
+  writeFileSync(${JSON.stringify(counter)}, String(n + 1));
+});`)));
+    expect(readFileSync(counter, 'utf8')).toBe('12');
+  }, 60_000);
+
   it('decision racing a stage loses nothing', async () => {
     const file = tmpFile();
     const store = new JsonlApprovalStore(file);

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { existsSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withFileLock, FileLockTimeoutError } from '../src/file-lock.js';
@@ -29,7 +30,7 @@ describe('withFileLock', () => {
 
   it('times out with FileLockTimeoutError while another holder is fresh', () => {
     const p = tmpFile();
-    writeFileSync(`${p}.lock`, '999999 0');
+    writeFileSync(`${p}.lock`, `${process.pid} someone-else`); // a live holder
     let called = false;
     expect(() => withFileLock(p, () => { called = true; }, { timeoutMs: 50 })).toThrow(FileLockTimeoutError);
     expect(called).toBe(false);
@@ -38,10 +39,27 @@ describe('withFileLock', () => {
 
   it('recovers a stale lock', () => {
     const p = tmpFile();
-    writeFileSync(`${p}.lock`, '999999 0');
+    writeFileSync(`${p}.lock`, `${process.pid} someone-else`);
     const old = (Date.now() - 60_000) / 1000;
     utimesSync(`${p}.lock`, old, old);
     expect(withFileLock(p, () => 'ran', { staleMs: 1000 })).toBe('ran');
     expect(existsSync(`${p}.lock`)).toBe(false);
+  });
+
+  it('release does not remove a lock it no longer owns', () => {
+    const p = tmpFile();
+    withFileLock(p, () => {
+      // Our lock was judged stale and taken over by another process meanwhile.
+      unlinkSync(`${p}.lock`);
+      writeFileSync(`${p}.lock`, `${process.pid} new-owner`);
+    });
+    expect(readFileSync(`${p}.lock`, 'utf8')).toBe(`${process.pid} new-owner`);
+  });
+
+  it('takes over at once a lock whose process is dead', () => {
+    const p = tmpFile();
+    const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+    writeFileSync(`${p}.lock`, `${dead.stdout.trim()} crashed-holder`); // fresh mtime, dead owner
+    expect(withFileLock(p, () => 'ran', { timeoutMs: 200 })).toBe('ran');
   });
 });

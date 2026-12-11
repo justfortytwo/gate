@@ -8,7 +8,7 @@
 //   store and notifies an approver channel. Pass it to decide() via opts.store /
 //   opts.audit. The two implementations here keep the gate fully standalone.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { withFileLock, type FileLockOptions } from './file-lock.js';
 
@@ -202,7 +202,23 @@ export class JsonlApprovalStore implements ApprovalStore {
 
   private append(row: PendingApproval): void {
     mkdirSync(dirname(this.filePath), { recursive: true });
-    appendFileSync(this.filePath, `${JSON.stringify(row)}\n`, 'utf8');
+    // A writer that died mid-append leaves a last line with no newline; start a fresh
+    // line so this record is not glued onto the torn one and dropped with it.
+    appendFileSync(this.filePath, `${this.endsTorn() ? '\n' : ''}${JSON.stringify(row)}\n`, 'utf8');
+  }
+
+  private endsTorn(): boolean {
+    if (!existsSync(this.filePath)) return false;
+    const size = statSync(this.filePath).size;
+    if (size === 0) return false;
+    const fd = openSync(this.filePath, 'r');
+    try {
+      const last = Buffer.alloc(1);
+      readSync(fd, last, 0, 1, size - 1);
+      return last[0] !== 0x0a;
+    } finally {
+      closeSync(fd);
+    }
   }
 
   async addPending(input: AddPendingInput): Promise<string> {

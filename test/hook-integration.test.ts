@@ -94,7 +94,7 @@ describe('gate-hook (subprocess)', () => {
   it('hook denies when the store lock cannot be taken', () => {
     const dir = newProject();
     mkdirSync(join(dir, '.gate'), { recursive: true });
-    writeFileSync(join(dir, '.gate', 'approvals.jsonl.lock'), '999999 0'); // a fresh holder
+    writeFileSync(join(dir, '.gate', 'approvals.jsonl.lock'), `${process.pid} someone-else`); // a live holder
     const started = Date.now();
     const d = hook(evt({ tool_name: 'mcp__messaging__send', tool_input: { to: 'x' }, tool_use_id: 'tu_l' }, dir), dir,
       { GATE_LOCK_TIMEOUT_MS: '100' });
