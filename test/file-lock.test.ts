@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFil
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { withFileLock, FileLockTimeoutError } from '../src/file-lock.js';
+import { withFileLock, FileLockTimeoutError, hostIdentity } from '../src/file-lock.js';
 
 function tmpFile(): string {
   return join(mkdtempSync(join(tmpdir(), 'gate-lock-')), 'approvals.jsonl');
@@ -59,7 +59,14 @@ describe('withFileLock', () => {
   it('takes over at once a lock whose process is dead', () => {
     const p = tmpFile();
     const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
-    writeFileSync(`${p}.lock`, `${dead.stdout.trim()} crashed-holder`); // fresh mtime, dead owner
+    writeFileSync(`${p}.lock`, `${dead.stdout.trim()} ${hostIdentity()} crashed-holder`); // fresh mtime, dead owner on this host
     expect(withFileLock(p, () => 'ran', { timeoutMs: 200 })).toBe('ran');
+  });
+  it('never judges a lock from another host or pid namespace by its pid', () => {
+    const p = tmpFile();
+    const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+    // Same pid number, but written by another container/host: its liveness is unknowable here.
+    writeFileSync(`${p}.lock`, `${dead.stdout.trim()} other-host|pid:[1] someone-else`);
+    expect(() => withFileLock(p, () => 'ran', { timeoutMs: 100 })).toThrow(FileLockTimeoutError);
   });
 });

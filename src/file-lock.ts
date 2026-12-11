@@ -2,15 +2,18 @@
 // separate short-lived processes, and a chat bridge records decisions from yet
 // another one, so every read-modify-write of the store must hold this lock.
 //
-// The lock is `<path>.lock`, created with O_EXCL and holding `<pid> <token>`. Only
-// the holder whose token is in the file removes it. A lock is abandoned when its
-// process is gone (same host) or it is older than `staleMs`; breaking one is itself
+// The lock is `<path>.lock`, created with O_EXCL and holding `<pid> <host> <token>`.
+// Only the holder whose content is in the file removes it. A lock is abandoned when
+// it is older than `staleMs`, or when its process is gone — judged only for a lock
+// written on this host and pid namespace (a container sharing the volume has its own
+// pid numbers, so a pid from there says nothing here); breaking one is itself
 // serialized by `<path>.lock.break` and re-checks the token under that guard, so a
 // breaker can never remove a lock someone else just took. Synchronous on purpose:
 // the store's file operations are synchronous, and a hook process does nothing else.
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, openSync, writeSync, closeSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { mkdirSync, openSync, writeSync, closeSync, readFileSync, readlinkSync, statSync, unlinkSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname } from 'node:path';
 
 export interface FileLockOptions {
@@ -72,9 +75,24 @@ function removeIfPresent(path: string): void {
   }
 }
 
-/** The holder process is known to be gone (only provable for a pid on this host). */
+/** This host and pid namespace, as written into a lock: `<hostname>|<pid ns>`, no spaces. */
+export function hostIdentity(): string {
+  let ns = '';
+  try {
+    ns = readlinkSync('/proc/self/ns/pid'); // Linux: `pid:[4026531836]`
+  } catch {
+    // No /proc (macOS, Windows): the hostname alone identifies the host.
+  }
+  return `${hostname()}|${ns}`.replace(/\s/g, '_');
+}
+
+const HOST = hostIdentity();
+
+/** The holder process is known to be gone: only provable for a lock from this host and pid namespace. */
 function holderIsDead(content: string): boolean {
-  const pid = Number(content.split(' ')[0]);
+  const [pidText, host] = content.split(' ');
+  if (host !== HOST) return false;
+  const pid = Number(pidText);
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -115,7 +133,7 @@ export function withFileLock<T>(path: string, fn: () => T, opts: FileLockOptions
   const staleMs = opts.staleMs ?? 30_000;
   const retryMs = opts.retryMs ?? 10;
   const lockPath = `${path}.lock`;
-  const mine = `${process.pid} ${randomUUID()}`;
+  const mine = `${process.pid} ${HOST} ${randomUUID()}`;
   mkdirSync(dirname(path), { recursive: true });
 
   const deadline = Date.now() + timeoutMs;
