@@ -203,6 +203,20 @@ files = []
         rmSync(base, { recursive: true, force: true });
       }
     });
+    it('guards a path that names the project root in another letter case', () => {
+      const base = mkdtempSync(join(tmpdir(), 'gate-case-'));
+      try {
+        const root = join(base, 'proj');
+        mkdirSync(join(root, '.gate'), { recursive: true });
+        const upper = join(base, 'PROJ');
+        expect(classify(bare, 'Write', { file_path: join(upper, '.gate', 'approvals.jsonl') }, root)).toBe('irreversible');
+        expect(classify(bare, 'Write', { file_path: join(upper, '.gate', 'new', 'x') }, root)).toBe('irreversible');
+        expect(classify(bare, 'Write', { file_path: '../PROJ/.codex/hooks.json' }, root)).toBe('irreversible');
+        expect(classify(bare, 'Write', { file_path: join(upper, 'notes.md') }, root)).toBe('internal');
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
     it('guards only whole path segments at the project root', () => {
       expect(classify(bare, 'Write', { file_path: '.gatekeeper/notes.txt' }, '/proj')).toBe('internal');
       expect(classify(bare, 'Write', { file_path: 'src/.gate.ts' }, '/proj')).toBe('internal');

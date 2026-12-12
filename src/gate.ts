@@ -240,14 +240,16 @@ export function patchTargets(patch: string): string[] {
 
 /**
  * `abs` with symbolic links resolved: realpath of its deepest existing ancestor
- * plus the part that does not exist yet (a file about to be created).
+ * plus the part that does not exist yet (a file about to be created). The native
+ * realpath also returns the on-disk letter case (macOS), so `/X/PROJ` and `/x/proj`
+ * resolve alike.
  */
 function realish(abs: string): string {
   let dir = abs;
   const tail: string[] = [];
   for (;;) {
     try {
-      return join(realpathSync(dir), ...tail);
+      return join(realpathSync.native(dir), ...tail);
     } catch {
       const parent = dirname(dir);
       if (parent === dir) return abs;
@@ -280,7 +282,16 @@ const BUILTIN_GUARD_DIRS = ['.gate/', '.codex/'];
  */
 function guarded(m: Manifest, target: string, root: string, toolCwd: string): boolean {
   const abs = isAbsolute(target) ? resolve(target) : resolve(toolCwd, target);
-  for (const rel of [inside(root, abs), inside(realish(root), realish(abs))]) {
+  const realRoot = realish(root);
+  const realAbs = realish(abs);
+  // Also placed case-folded: on a case-insensitive filesystem a path may name the
+  // root in another letter case and still land inside it.
+  for (const rel of [
+    inside(root, abs),
+    inside(realRoot, realAbs),
+    inside(root.toLowerCase(), abs.toLowerCase()),
+    inside(realRoot.toLowerCase(), realAbs.toLowerCase()),
+  ]) {
     if (rel === null) {
       if (m.guardOutside) return true;
       continue;
