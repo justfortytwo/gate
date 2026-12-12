@@ -189,23 +189,24 @@ function editTargets(toolInput: Record<string, unknown>): string[] {
     .filter((v): v is string => typeof v === 'string' && v.length > 0);
 }
 
-const PATCH_MARKERS = ['*** Add File:', '*** Update File:', '*** Delete File:', '*** Move to:'];
+// A file marker as a patch applier may read it: `***`, a keyword, a colon, a path.
+// Whitespace around and inside the header is tolerated and the keyword is
+// case-insensitive; tolerating more than any applier does only over-guards.
+const PATCH_MARKER = /^\*\*\*[ \t]*(?:(?:add|update|delete)[ \t]+file|move[ \t]+to)[ \t]*:(.*)$/i;
 
 /**
- * Paths named by a Codex `apply_patch` body: the lines starting `*** Add File:`,
- * `*** Update File:`, `*** Delete File:` or `*** Move to:` (after optional leading whitespace, as the Codex parser trims lines), trimmed,
- * in order. A marker with an empty path names nothing. Matching is line-based and
- * does not require a well-formed patch: a content line mistaken for a marker only
- * over-guards.
+ * Paths named by a Codex `apply_patch` body, in order: the path of every line
+ * whose trimmed text is an `*** Add File:`, `*** Update File:`, `*** Delete File:`
+ * or `*** Move to:` header. Lines split on CRLF, CR, LF and the Unicode line and
+ * paragraph separators. A marker with an empty path names nothing. Matching is
+ * line-based and does not require a well-formed patch: a content line mistaken
+ * for a marker only over-guards.
  */
 export function patchTargets(patch: string): string[] {
   const out: string[] = [];
-  for (const raw of patch.split('\n')) {
-    const line = raw.trimStart();
-    const marker = PATCH_MARKERS.find((mk) => line.startsWith(mk));
-    if (!marker) continue;
-    const path = line.slice(marker.length).trim();
-    if (path.length > 0) out.push(path);
+  for (const raw of patch.split(/\r\n|[\r\n\u2028\u2029]/)) {
+    const path = PATCH_MARKER.exec(raw.trim())?.[1]?.trim();
+    if (path) out.push(path);
   }
   return out;
 }
@@ -265,9 +266,9 @@ export function classify(
   // 1. Protect the guard: editing a guarded path is irreversible. A relative
   //    path is resolved the way the tool resolves it (toolCwd), then placed
   //    against the project root.
+  const root = resolve(cwd ?? '.');
+  const base = toolCwd ? resolve(toolCwd) : root;
   if (EDIT_TOOLS.has(toolName)) {
-    const root = resolve(cwd ?? '.');
-    const base = toolCwd ? resolve(toolCwd) : root;
     if (editTargets(toolInput).some((t) => guarded(m, t, root, base))) return 'irreversible';
   }
   //    Codex edits through `apply_patch`; every file section is an edit target.
@@ -275,8 +276,6 @@ export function classify(
   if (toolName === 'apply_patch') {
     const patch = toolInput['command'];
     const targets = typeof patch === 'string' ? patchTargets(patch) : [];
-    const root = resolve(cwd ?? '.');
-    const base = toolCwd ? resolve(toolCwd) : root;
     if (targets.some((t) => guarded(m, t, root, base))) return 'irreversible';
     const manifestTier = m.tiers.get(toolName) ?? m.defaultTier;
     return targets.length === 0 && RANK[manifestTier] < RANK.external ? 'external' : manifestTier;

@@ -197,6 +197,24 @@ outside_project = true
       expect(patchTargets('  *** Update File: indented.txt')).toEqual(['indented.txt']);
       expect(patchTargets('*** Update File:   ')).toEqual([]);
     });
+    it('patchTargets tolerates whitespace, case and every line separator', () => {
+      expect(patchTargets('\t*** Update File: tab.txt')).toEqual(['tab.txt']);
+      expect(patchTargets('*** update file: lower.txt')).toEqual(['lower.txt']);
+      expect(patchTargets('*** ADD FILE: upper.txt')).toEqual(['upper.txt']);
+      expect(patchTargets('***  Update File:x.txt')).toEqual(['x.txt']);
+      expect(patchTargets('***\tUpdate File:\t y.txt \t')).toEqual(['y.txt']);
+      expect(patchTargets('*** Update File: cr.txt\r')).toEqual(['cr.txt']);
+      expect(patchTargets('*** Add File: a.txt\r*** Add File: b.txt')).toEqual(['a.txt', 'b.txt']);
+      expect(patchTargets('*** Add File: a.txt\u2028*** Add File: b.txt\u2029*** Add File: c.txt'))
+        .toEqual(['a.txt', 'b.txt', 'c.txt']);
+      expect(patchTargets('*** Delete File: old.txt\n*** Move to: new.txt')).toEqual(['old.txt', 'new.txt']);
+    });
+    it('guards an indented, odd-case or CR-separated marker', () => {
+      expect(classify(g, 'apply_patch', patch('  *** Update File: .env'), '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', patch('*** update file: .env'), '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', { command: '*** Add File: ok.txt\r*** Add File: .env' }, '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', { command: '*** Add File: ok.txt\u2028*** Add File: .env' }, '/proj')).toBe('irreversible');
+    });
     it('uses the manifest tier for an unguarded patch', () => {
       expect(classify(g, 'apply_patch', patch('*** Update File: src/a.ts', '@@', '-a', '+b'), '/proj')).toBe('internal');
     });
