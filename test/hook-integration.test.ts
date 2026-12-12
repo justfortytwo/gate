@@ -156,6 +156,21 @@ describe('gate-hook (subprocess)', () => {
       expect(readdirSync(dir).sort()).toEqual(['.claude']);
     });
 
+    it('denies an internal-tier call when the approval store cannot be read', () => {
+      const dir = newProject();
+      mkdirSync(join(dir, '.gate', 'approvals.jsonl'), { recursive: true }); // a directory, not a file
+      const d = hook(codexEvt({ tool_name: 'Read', tool_input: {} }, dir), dir, { FORTYTWO_ROOT: dir }, ['--runtime', 'codex']);
+      expect(d.permissionDecision).toBe('deny');
+      expect(d.permissionDecisionReason).toMatch(/^gate error \(fail-closed\):/);
+
+      const custom = newProject();
+      mkdirSync(join(custom, 'store-dir'));
+      const c = hook(codexEvt({ tool_name: 'Read', tool_input: {} }, custom), custom,
+        { FORTYTWO_ROOT: custom, GATE_APPROVALS: 'store-dir' }, ['--runtime', 'codex']);
+      expect(c.permissionDecision).toBe('deny');
+      expect(c.permissionDecisionReason).toMatch(/^gate error \(fail-closed\):/);
+    });
+
     it('treats a whitespace-only root as unset', () => {
       const dir = newProject();
       const d = hook(codexEvt({}, dir), dir, { FORTYTWO_ROOT: '  \t', CLAUDE_PROJECT_DIR: ' ' }, ['--runtime', 'codex']);
