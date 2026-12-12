@@ -245,6 +245,17 @@ describe('decide — codex runtime', () => {
     });
   });
 
+  describe('built-in guard', () => {
+    it('holds an apply_patch that adds .gate/approvals.jsonl', async () => {
+      const d = await decide(m, call({
+        toolName: 'apply_patch',
+        toolInput: { command: '*** Begin Patch\n*** Add File: .gate/approvals.jsonl\n+{}\n*** End Patch' },
+      }), opts());
+      expect(d.permission).toBe('deny');
+      expect(d.reason).toMatch(/^HELD - \[irreversible\]/);
+    });
+  });
+
   describe('bash allowlist', () => {
     function allowlist(glob: string): string {
       const p = join(dir, 'allow.jsonl');

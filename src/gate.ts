@@ -265,6 +265,15 @@ function inside(root: string, abs: string): string | null {
 }
 
 /**
+ * Directories guarded on every runtime whatever the manifest says: `.gate/` holds
+ * the approvals (an agent that could write a record could approve itself) and
+ * `.codex/` holds the Codex hook wiring (an edit there can switch the gate off).
+ * A custom GATE_APPROVALS path outside `.gate/` is not covered by this built-in
+ * guard; list it in the manifest's [guard] to protect it.
+ */
+const BUILTIN_GUARD_DIRS = ['.gate/', '.codex/'];
+
+/**
  * Is writing `target` guarded? Checked on the path as written AND with symbolic
  * links resolved, case-insensitively (a guard on ".env" must hold ".ENV" on
  * macOS/Windows; on a case-sensitive filesystem this only over-guards).
@@ -278,7 +287,11 @@ function guarded(m: Manifest, target: string, root: string, toolCwd: string): bo
     }
     const lower = rel.toLowerCase();
     for (const f of m.guardFiles) if (f.toLowerCase() === lower) return true;
-    if (m.guardDirs?.some((dir) => lower.startsWith(dir.toLowerCase()))) return true;
+    for (const dir of [...BUILTIN_GUARD_DIRS, ...(m.guardDirs ?? [])]) {
+      const d = dir.toLowerCase();
+      // The directory itself (a file written in its place) or anything below it.
+      if (lower.startsWith(d) || lower === d.slice(0, -1)) return true;
+    }
   }
   return false;
 }
@@ -361,7 +374,10 @@ export async function decide(
   const store = opts.store ?? defaultStore;
   const audit = opts.audit ?? new NullAuditLogger();
   if (ctx.runtime === 'codex') return decideCodex(m, ctx, store, audit);
-  return decideClaude(m, ctx, store, audit);
+  if (ctx.runtime === undefined || ctx.runtime === 'claude') return decideClaude(m, ctx, store, audit);
+  // An unknown runtime cannot be held the way it expects; fail closed.
+  const tier = classify(m, ctx.toolName, ctx.toolInput, ctx.cwd, ctx.toolCwd);
+  return { permission: 'deny', tier, reason: `[${tier}] ${ctx.toolName} denied: unknown runtime '${String(ctx.runtime)}'.` };
 }
 
 /** Where the call runs: the project root and the directory the tool resolves paths from. */

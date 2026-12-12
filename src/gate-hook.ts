@@ -16,6 +16,9 @@
 // first of: CLAUDE_PROJECT_DIR (set by Claude Code for every hook), FORTYTWO_ROOT
 // (set by whoever launches the runtime, e.g. for Codex), the event's cwd, the
 // process cwd. So the same files are used after the session changes directory.
+// On Codex the event's cwd is chosen by the agent for each call, so it could point
+// the gate at a policy and approvals of its own: with --runtime codex the root must
+// come from CLAUDE_PROJECT_DIR or FORTYTWO_ROOT, and without either every call is denied.
 // FORTYTWO_RUN_ID, when set, is recorded on every hold this process stages.
 //
 // Configuration (all optional, resolved relative to the project root):
@@ -90,7 +93,12 @@ async function main(): Promise<void> {
   }
 
   try {
-    const root = resolve(process.env.CLAUDE_PROJECT_DIR || process.env.FORTYTWO_ROOT || evt.cwd || process.cwd());
+    const configuredRoot = process.env.CLAUDE_PROJECT_DIR || process.env.FORTYTWO_ROOT;
+    if (runtime === 'codex' && !configuredRoot) {
+      emit('deny', 'gate error (fail-closed): FORTYTWO_ROOT is not set; the gate cannot locate the project policy on Codex.');
+      return;
+    }
+    const root = resolve(configuredRoot || evt.cwd || process.cwd());
     const manifestPath = process.env.GATE_MANIFEST
       ? resolve(root, process.env.GATE_MANIFEST)
       : resolve(root, '.claude', 'policy', 'capabilities.toml');

@@ -170,6 +170,45 @@ outside_project = true
       }
     });
   });
+  describe('built-in guard: .gate/ and .codex/', () => {
+    const bare = parseManifest(`
+default_tier = "external"
+[tiers]
+"Write" = "internal"
+"apply_patch" = "internal"
+[guard]
+files = []
+`);
+    it.each(['.gate/approvals.jsonl', '.gate/approvals.jsonl.lock', '.codex/hooks.json', '.codex/config.toml'])(
+      'a Write to %s is irreversible with an empty [guard]', (path) => {
+        expect(classify(bare, 'Write', { file_path: path }, '/proj')).toBe('irreversible');
+        expect(classify(bare, 'Write', { file_path: `/proj/${path}` }, '/proj')).toBe('irreversible');
+      },
+    );
+    it('guards Edit, NotebookEdit and apply_patch the same way', () => {
+      expect(classify(bare, 'Edit', { file_path: '.gate/approvals.jsonl' }, '/proj')).toBe('irreversible');
+      expect(classify(bare, 'NotebookEdit', { notebook_path: '.codex/x.ipynb' }, '/proj')).toBe('irreversible');
+      expect(classify(bare, 'apply_patch', { command: '*** Begin Patch\n*** Add File: .gate/x\n+y\n*** End Patch' }, '/proj'))
+        .toBe('irreversible');
+    });
+    it('ignores letter case and follows symbolic links', () => {
+      expect(classify(bare, 'Write', { file_path: '.GATE/approvals.jsonl' }, '/proj')).toBe('irreversible');
+      expect(classify(bare, 'Write', { file_path: '.Codex/hooks.json' }, '/proj')).toBe('irreversible');
+      const base = mkdtempSync(join(tmpdir(), 'gate-builtin-'));
+      try {
+        mkdirSync(join(base, '.gate'));
+        symlinkSync(join(base, '.gate'), join(base, 'innocent'));
+        expect(classify(bare, 'Write', { file_path: 'innocent/approvals.jsonl' }, base)).toBe('irreversible');
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+    it('guards only whole path segments at the project root', () => {
+      expect(classify(bare, 'Write', { file_path: '.gatekeeper/notes.txt' }, '/proj')).toBe('internal');
+      expect(classify(bare, 'Write', { file_path: 'src/.gate.ts' }, '/proj')).toBe('internal');
+      expect(classify(bare, 'Write', { file_path: '.codexrc' }, '/proj')).toBe('internal');
+    });
+  });
   describe('apply_patch', () => {
     const g = parseManifest(`
 default_tier = "external"
@@ -399,5 +438,15 @@ describe('decide — claude approval identity', () => {
     // The in-memory store keeps the payload as an object; JSONL could not serialize it either way.
     const d = await decide(m, { ...ext(), toolInput: { to: 'x', n: 1n as unknown as number } }, { store });
     expect(d.permission).toBe('defer');
+  });
+});
+
+describe('decide — runtime', () => {
+  it('denies an unknown runtime value', async () => {
+    const d = await decide(m, {
+      toolName: 'Read', toolInput: {}, toolUseId: 'tu_rt', runtime: 'gemini' as unknown as 'codex',
+    }, { store });
+    expect(d.permission).toBe('deny');
+    expect(d.reason).toContain("'gemini'");
   });
 });

@@ -3,7 +3,7 @@
 // permissionDecision; the gate CLI clears a deferred approval out of band.
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -141,6 +141,29 @@ describe('gate-hook (subprocess)', () => {
       const frozen = hook(codexEvt({ tool_name: 'Read', tool_input: {}, tool_use_id: 'call_2' }, sub), sub, env, ['--runtime=codex']);
       expect(frozen.permissionDecision).toBe('deny');
       expect(frozen.permissionDecisionReason).toMatch(/^Session is waiting for the owner's decision on #/);
+    });
+
+    it('denies without FORTYTWO_ROOT or CLAUDE_PROJECT_DIR and writes nothing under the event cwd', () => {
+      const dir = newProject();
+      for (const env of [{}, { FORTYTWO_ROOT: '', CLAUDE_PROJECT_DIR: '' }]) {
+        const d = hook(codexEvt({}, dir), dir, env, ['--runtime', 'codex']);
+        expect(d.permissionDecision).toBe('deny');
+        expect(d.permissionDecisionReason).toBe(
+          'gate error (fail-closed): FORTYTWO_ROOT is not set; the gate cannot locate the project policy on Codex.',
+        );
+      }
+      expect(existsSync(join(dir, '.gate'))).toBe(false);
+      expect(readdirSync(dir).sort()).toEqual(['.claude']);
+    });
+
+    it('uses CLAUDE_PROJECT_DIR as the root when FORTYTWO_ROOT is unset', () => {
+      const dir = newProject();
+      const sub = join(dir, 'pkg');
+      mkdirSync(sub);
+      const d = hook(codexEvt({}, sub), sub, { CLAUDE_PROJECT_DIR: dir }, ['--runtime', 'codex']);
+      expect(d.permissionDecision).toBe('deny');
+      expect(d.permissionDecisionReason).toMatch(/^HELD - /);
+      expect(existsSync(join(dir, '.gate', 'approvals.jsonl'))).toBe(true);
     });
 
     it.each([['--runtime', 'bogus'], ['--runtime=bogus'], ['--runtime'], ['--runtime='], ['--runtime=codex', '--runtime=claude']])('denies with %s', (...args) => {
