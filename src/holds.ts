@@ -35,8 +35,14 @@ export interface Held {
   toolUseId: string;
   name: string;
   input: Record<string, unknown>;
-  /** Bash: the command; otherwise compact JSON; '' for {}; cut at 600 characters. */
+  /**
+   * Bash: the command, then (when the input has other keys) a newline and the
+   * compact JSON of those keys. Any other tool: compact JSON of the whole input.
+   * '' for {}; cut at 600 characters.
+   */
   detail: string;
+  /** True when `detail` was cut: it does not show the whole input. */
+  detailCut: boolean;
   /** Undefined when the store has no record. */
   status?: ApprovalStatus;
 }
@@ -53,16 +59,23 @@ function storeOf(ctx: HoldContext): HoldStore {
   return ctx.store ?? new JsonlApprovalStore(approvalsPath(ctx.root, ctx.env ?? process.env));
 }
 
-function describeInput(input: Record<string, unknown>): string {
+function describeInput(name: string, input: Record<string, unknown>): { detail: string; detailCut: boolean } {
+  let text: string;
   const command = input['command'];
-  const text = typeof command === 'string' ? command : JSON.stringify(input);
-  if (text === '{}') return '';
-  return text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX)}… (cut)` : text;
+  if (name === 'Bash' && typeof command === 'string') {
+    const { command: _command, ...rest } = input;
+    text = Object.keys(rest).length > 0 ? `${command}\n${JSON.stringify(rest)}` : command;
+  } else {
+    text = JSON.stringify(input);
+    if (text === '{}') text = '';
+  }
+  if (text.length <= DETAIL_MAX) return { detail: text, detailCut: false };
+  return { detail: `${text.slice(0, DETAIL_MAX)}… (cut)`, detailCut: true };
 }
 
 function fromRecord(row: PendingApproval): Held {
   const input = row.payload;
-  return { id: row.id, toolUseId: row.tool_use_id, name: row.tool, input, detail: describeInput(input), status: row.status };
+  return { id: row.id, toolUseId: row.tool_use_id, name: row.tool, input, ...describeInput(row.tool, input), status: row.status };
 }
 
 /**
@@ -149,7 +162,7 @@ export async function withHeld<R extends {
 }>(result: R, ctx: HoldContext & { since?: number }): Promise<R & { held?: Held }> {
   const native = result.nativeHeld;
   if (native) {
-    const base: Held = { id: '', toolUseId: native.id, name: native.name, input: native.input, detail: describeInput(native.input) };
+    const base: Held = { id: '', toolUseId: native.id, name: native.name, input: native.input, ...describeInput(native.name, native.input) };
     try {
       const row = await storeOf(ctx).getByToolUseId(native.id);
       if (row) return { ...result, held: { ...base, id: row.id, status: row.status } };

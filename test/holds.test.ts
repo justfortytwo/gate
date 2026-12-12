@@ -51,7 +51,7 @@ async function until(cond: () => boolean, ms = 2000): Promise<void> {
 }
 
 function held(over: Partial<Held> = {}): Held {
-  return { id: 'pa_1', toolUseId: 'tu_1', name: 'Bash', input: { command: 'ls' }, detail: 'ls', status: 'pending', ...over };
+  return { id: 'pa_1', toolUseId: 'tu_1', name: 'Bash', input: { command: 'ls' }, detail: 'ls', detailCut: false, status: 'pending', ...over };
 }
 
 describe('newRunId', () => {
@@ -114,12 +114,46 @@ describe('watchTurn', () => {
 
   it('ignores a newest hold that is not pending', async () => {
     const { store, clock, ctx } = setup();
+    await store.stageHold(hold());
+    await store.setDecisionByToolUseId('tu_1', 'denied');
+    const denied = await store.getByToolUseId('tu_1');
+    const stub = Object.create(store) as HoldStore;
+    let calls = 0;
+    stub.findHold = async () => { calls += 1; return denied; };
+    const interrupt = vi.fn();
+    const w = watchTurn({ interrupt }, { ...ctx, store: stub }, { pollMs: 5, now: () => clock.now });
+    await until(() => calls >= 3);
+    expect(interrupt).not.toHaveBeenCalled();
+    w.stop();
+  });
+
+  it('interrupts for a hold staged in the same millisecond the watch started', async () => {
+    const { store, clock, ctx } = setup();
     const interrupt = vi.fn();
     const w = watchTurn({ interrupt }, ctx, { pollMs: 5, now: () => clock.now });
     await store.stageHold(hold());
-    await store.setDecisionByToolUseId('tu_1', 'denied');
-    await sleep(40);
-    expect(interrupt).not.toHaveBeenCalled();
+    await until(() => interrupt.mock.calls.length > 0);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    w.stop();
+  });
+
+  it('keeps polling when the onError handler throws', async () => {
+    const { store, clock, ctx } = setup();
+    const real = store.findHold.bind(store);
+    const flaky = Object.create(store) as HoldStore;
+    let calls = 0;
+    flaky.findHold = async (m) => {
+      calls += 1;
+      if (calls <= 2) throw new Error('lock');
+      return real(m);
+    };
+    const onError = vi.fn(() => { throw new Error('handler'); });
+    const interrupt = vi.fn();
+    const w = watchTurn({ interrupt }, { ...ctx, store: flaky }, { pollMs: 5, now: () => clock.now, onError });
+    await store.stageHold(hold());
+    await until(() => interrupt.mock.calls.length > 0);
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(interrupt).toHaveBeenCalledTimes(1);
     w.stop();
   });
 
@@ -267,7 +301,7 @@ describe('withHeld', () => {
   it('Claude: no store record gives id "" and no status', async () => {
     const { ctx } = setup();
     const out = await withHeld({ nativeHeld: { id: 'x', name: 'Write', input: { path: 'a' } } }, { ...ctx, runtime: 'claude' });
-    expect(out.held).toEqual({ id: '', toolUseId: 'x', name: 'Write', input: { path: 'a' }, detail: '{"path":"a"}' });
+    expect(out.held).toEqual({ id: '', toolUseId: 'x', name: 'Write', input: { path: 'a' }, detail: '{"path":"a"}', detailCut: false });
     expect(out.held).not.toHaveProperty('status');
   });
 
@@ -276,7 +310,7 @@ describe('withHeld', () => {
     const broken = Object.create(ctx.store as object) as HoldStore;
     broken.getByToolUseId = async () => { throw new Error('lock'); };
     const out = await withHeld({ nativeHeld: { id: 'x', name: 'Bash', input: { command: 'ls' } } }, { ...ctx, runtime: 'claude', store: broken });
-    expect(out.held).toEqual({ id: '', toolUseId: 'x', name: 'Bash', input: { command: 'ls' }, detail: 'ls' });
+    expect(out.held).toEqual({ id: '', toolUseId: 'x', name: 'Bash', input: { command: 'ls' }, detail: 'ls', detailCut: false });
   });
 
   it('Claude without nativeHeld returns no held', async () => {
@@ -345,15 +379,46 @@ describe('withHeld', () => {
     expect(result).toEqual({ sessionId: 's1' });
   });
 
-  it('cuts a long detail at 600 characters and shows {} as empty', async () => {
+  it('shows {} as an empty detail', async () => {
     const { ctx } = setup();
-    const long = 'x'.repeat(700);
-    const a = await withHeld({ nativeHeld: { id: 'a', name: 'Bash', input: { command: long } } }, { ...ctx, runtime: 'claude' });
-    expect(a.held?.detail).toBe(`${'x'.repeat(600)}… (cut)`);
-    const b = await withHeld({ nativeHeld: { id: 'b', name: 'Foo', input: {} } }, { ...ctx, runtime: 'claude' });
-    expect(b.held?.detail).toBe('');
-    const c = await withHeld({ nativeHeld: { id: 'c', name: 'Foo', input: { k: 'y'.repeat(700) } } }, { ...ctx, runtime: 'claude' });
-    expect(c.held?.detail).toBe(`${JSON.stringify({ k: 'y'.repeat(700) }).slice(0, 600)}… (cut)`);
+    const out = await withHeld({ nativeHeld: { id: 'b', name: 'Foo', input: {} } }, { ...ctx, runtime: 'claude' });
+    expect(out.held).toMatchObject({ detail: '', detailCut: false });
+  });
+
+  it('shows the bare command only for Bash with a command alone', async () => {
+    const { ctx } = setup();
+    const c = { ...ctx, runtime: 'claude' as const };
+    const a = await withHeld({ nativeHeld: { id: 'a', name: 'Bash', input: { command: 'ls' } } }, c);
+    expect(a.held?.detail).toBe('ls');
+    const b = await withHeld({ nativeHeld: { id: 'b', name: 'Bash', input: { command: 'ls', run_in_background: true } } }, c);
+    expect(b.held?.detail).toBe('ls\n{"run_in_background":true}');
+  });
+
+  it('shows every key of a non-Bash tool, even when it has a command key', async () => {
+    const { ctx } = setup();
+    const input = { command: 'ls', url: 'https://x' };
+    const out = await withHeld({ nativeHeld: { id: 'a', name: 'Fetch', input } }, { ...ctx, runtime: 'claude' });
+    expect(out.held?.detail).toBe(JSON.stringify(input));
+  });
+
+  it('marks a detail longer than 600 characters as cut', async () => {
+    const { ctx } = setup();
+    const c = { ...ctx, runtime: 'claude' as const };
+    const exact = await withHeld({ nativeHeld: { id: 'a', name: 'Bash', input: { command: 'x'.repeat(600) } } }, c);
+    expect(exact.held).toMatchObject({ detail: 'x'.repeat(600), detailCut: false });
+    const over = await withHeld({ nativeHeld: { id: 'b', name: 'Bash', input: { command: 'x'.repeat(601) } } }, c);
+    expect(over.held).toMatchObject({ detail: `${'x'.repeat(600)}… (cut)`, detailCut: true });
+    const json = { k: 'y'.repeat(700) };
+    const other = await withHeld({ nativeHeld: { id: 'c', name: 'Foo', input: json } }, c);
+    expect(other.held).toMatchObject({ detail: `${JSON.stringify(json).slice(0, 600)}… (cut)`, detailCut: true });
+  });
+
+  it('counts the extra keys of a Bash input toward the cut', async () => {
+    const { ctx } = setup();
+    const input = { command: 'x'.repeat(590), note: 'z'.repeat(50) };
+    const out = await withHeld({ nativeHeld: { id: 'a', name: 'Bash', input } }, { ...ctx, runtime: 'claude' });
+    expect(out.held?.detailCut).toBe(true);
+    expect(out.held?.detail.endsWith('… (cut)')).toBe(true);
   });
 });
 
