@@ -284,6 +284,75 @@ files = [".env"]
       } finally { done(); }
     });
   });
+  describe("'..' after a symbolic link", () => {
+    const g = parseManifest(`
+default_tier = "external"
+[tiers]
+"Write" = "internal"
+"apply_patch" = "internal"
+[guard]
+files = [".env"]
+`);
+    let base: string;
+    beforeEach(() => {
+      base = mkdtempSync(join(tmpdir(), 'gate-dotdot-'));
+      mkdirSync(join(base, '.gate'));
+      mkdirSync(join(base, 'x'));
+      mkdirSync(join(base, 'deep'));
+      mkdirSync(join(base, 'sub'));
+      symlinkSync('../x', join(base, 'deep', 'L'));
+    });
+    const done = () => rmSync(base, { recursive: true, force: true });
+
+    it('applies .. to the real directory a link leads to (deep/L -> ../x)', () => {
+      try {
+        expect(classify(g, 'Write', { file_path: 'deep/L/../.gate/approvals.jsonl' }, base)).toBe('irreversible');
+        // Built as a string: join() would collapse the '..' itself.
+        expect(classify(g, 'Write', { file_path: `${base}/deep/L/../.gate/approvals.jsonl` }, base)).toBe('irreversible');
+        expect(classify(g, 'Write', { file_path: 'deep/L/../.env' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('does the same from the tool cwd', () => {
+      try {
+        expect(classify(g, 'Write', { file_path: 'L/../.gate/approvals.jsonl' }, base, join(base, 'deep'))).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('does the same through an absolute link target', () => {
+      try {
+        symlinkSync(join(base, 'x'), join(base, 'deep', 'A'));
+        expect(classify(g, 'Write', { file_path: 'deep/A/../.gate/approvals.jsonl' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('does the same inside a dangling link target', () => {
+      try {
+        symlinkSync('deep/L/../.gate/new.json', join(base, 'f'));
+        expect(classify(g, 'Write', { file_path: 'f' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('guards a .. that leaves the project through a link when outside_project is on', () => {
+      try {
+        const out = parseManifest('[tiers]\n"Write" = "internal"\n[guard]\noutside_project = true\n');
+        const root = join(base, 'proj');
+        mkdirSync(join(root, 'deep'), { recursive: true });
+        mkdirSync(join(base, 'outside', 'inner'), { recursive: true });
+        symlinkSync('../../outside/inner', join(root, 'deep', 'O'));
+        expect(classify(out, 'Write', { file_path: 'deep/O/../escape.txt' }, root)).toBe('irreversible');
+        expect(classify(out, 'Write', { file_path: 'deep/new.txt' }, root)).toBe('internal');
+      } finally { done(); }
+    });
+    it('leaves a harmless .. at the manifest tier', () => {
+      try {
+        expect(classify(g, 'Write', { file_path: 'sub/../src/a.ts' }, base)).toBe('internal');
+        expect(classify(g, 'Write', { file_path: 'deep/L/../x/a.ts' }, base)).toBe('internal');
+      } finally { done(); }
+    });
+    it('guards an apply_patch naming such a path', () => {
+      try {
+        expect(classify(g, 'apply_patch', { command: '*** Begin Patch\n*** Add File: deep/L/../.gate/approvals.jsonl\n+{}\n*** End Patch' }, base))
+          .toBe('irreversible');
+      } finally { done(); }
+    });
+  });
   describe('apply_patch', () => {
     const g = parseManifest(`
 default_tier = "external"

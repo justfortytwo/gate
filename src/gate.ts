@@ -13,7 +13,7 @@
 //   ships only the in-memory + JSONL stores below so it stands alone.
 
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
+import { basename, dirname, join, parse, resolve, relative, isAbsolute, sep } from 'node:path';
 import { bashAllowlistPath, findBashAllowlistMatch } from './bash-allowlist.js';
 import {
   type ApprovalStore,
@@ -280,6 +280,76 @@ function realish(abs: string, hops: { n: number } = { n: 0 }): string | undefine
   return realish(resolve(realParent, target), hops);
 }
 
+/** The components of a path below its root, as written: `.` and `..` are kept. */
+function components(p: string): string[] {
+  return p.slice(parse(p).root.length).split(sep === '\\' ? /[\\/]+/ : /\/+/).filter((c) => c.length > 0);
+}
+
+interface Walked {
+  path: string;
+  /** Every component exists on disk (so `path` is a real, link-free path). */
+  complete: boolean;
+}
+
+/**
+ * Walk `comps` from the real directory `start` the way the OS does: `.` is
+ * skipped, `..` goes to the parent of the real directory reached so far, and a
+ * symbolic link is replaced by its target, walked the same way (relative to the
+ * real directory reached so far; an absolute target restarts at its root). At the
+ * first missing component the rest is appended as text (a `..` there is applied as
+ * text: nothing on disk to follow). Existing components take their on-disk letter
+ * case from the native realpath. Undefined on a link loop or past MAX_LINK_HOPS.
+ * Throws on any error other than a missing component.
+ */
+function walk(start: string, comps: string[], hops: { n: number }): Walked | undefined {
+  let cur = start;
+  for (let i = 0; i < comps.length; i++) {
+    const c = comps[i]!;
+    if (c === '.') continue;
+    if (c === '..') {
+      cur = dirname(cur);
+      continue;
+    }
+    const next = join(cur, c);
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(next).isSymbolicLink();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { path: resolve(next, ...comps.slice(i + 1)), complete: false };
+      throw e;
+    }
+    if (!isLink) {
+      cur = realpathSync.native(next);
+      continue;
+    }
+    hops.n += 1;
+    if (hops.n > MAX_LINK_HOPS) return undefined;
+    const target = readlinkSync(next);
+    const linked = walk(isAbsolute(target) ? parse(target).root : cur, components(target), hops);
+    if (linked === undefined) return undefined;
+    if (!linked.complete) return { path: resolve(linked.path, ...comps.slice(i + 1)), complete: false };
+    cur = linked.path;
+  }
+  return { path: cur, complete: true };
+}
+
+/**
+ * Where writing `target` from `toolCwd` lands, resolved one component at a time as
+ * the OS does (so `link/..` is the parent of the link's target, not the directory
+ * holding the link). Undefined when it cannot be placed: a link loop, too many
+ * hops, or any error other than a missing component. The caller treats that as guarded.
+ */
+function osResolve(target: string, toolCwd: string): string | undefined {
+  // Not normalized: '..' must meet the real directories on the way.
+  const full = isAbsolute(target) ? target : `${toolCwd}${sep}${target}`;
+  try {
+    return walk(parse(full).root, components(full), { n: 0 })?.path;
+  } catch {
+    return undefined;
+  }
+}
+
 /** `abs` relative to `root` with forward slashes, or null when it is outside. */
 function inside(root: string, abs: string): string | null {
   const rel = relative(root, abs);
@@ -305,15 +375,20 @@ function guarded(m: Manifest, target: string, root: string, toolCwd: string): bo
   const abs = isAbsolute(target) ? resolve(target) : resolve(toolCwd, target);
   const realRoot = realish(root);
   const realAbs = realish(abs);
-  // A link loop cannot be placed anywhere; fail closed.
-  if (realRoot === undefined || realAbs === undefined) return true;
-  // Also placed case-folded: on a case-insensitive filesystem a path may name the
-  // root in another letter case and still land inside it.
+  // Where the OS would actually write: '..' after a link follows the link.
+  const osAbs = osResolve(target, toolCwd);
+  // A path that cannot be placed (link loop, unexpected error) fails closed.
+  if (realRoot === undefined || realAbs === undefined || osAbs === undefined) return true;
+  // A superset check: guarded if the path as written, with links resolved, or as
+  // the OS walks it lands in a guarded place. Also placed case-folded: on a
+  // case-insensitive filesystem a path may name the root in another letter case.
   for (const rel of [
     inside(root, abs),
     inside(realRoot, realAbs),
+    inside(realRoot, osAbs),
     inside(root.toLowerCase(), abs.toLowerCase()),
     inside(realRoot.toLowerCase(), realAbs.toLowerCase()),
+    inside(realRoot.toLowerCase(), osAbs.toLowerCase()),
   ]) {
     if (rel === null) {
       if (m.guardOutside) return true;
