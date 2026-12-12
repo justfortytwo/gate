@@ -114,17 +114,21 @@ serves Codex when started with `--runtime codex` (see [Codex](#codex)).
 3. The agent re-fires the same call. The gate **consumes the one-shot exactly
    once** and allows it; any later re-fire is denied.
 
-An approval covers the identical call only. The re-fired call is matched by
-`tool_use_id` and must also agree with the staged call on runtime, project root,
+An approval covers the identical call only. On Claude Code the re-fired call is
+matched by `tool_use_id` and must also agree with the staged call on runtime, project root,
 session id, tool name, tool input, effective working directory and permission mode;
 a retry that differs in any of them is denied and the approval stays unused. Holds
-staged by 1.0.x carry no such identity and behave as before.
+staged by 1.0.x carry no such identity and behave as before. (On Codex the retry
+is a new call with a new id, so it is matched by this identity alone; see
+[Codex](#codex).)
 
 Holds expire on both runtimes: a pending one after 24 hours, an approved one that
-is not used within 10 minutes (`PENDING_TTL_MS`, `APPROVED_TTL_MS`). Expiry runs
+is not used within 10 minutes of the decision (`PENDING_TTL_MS`, `APPROVED_TTL_MS`). Expiry runs
 whenever the store is read or written, so even `fortytwo-gate list` may rewrite
 the file, and each process measures the TTLs with its own clock. A pending approval
-staged by 1.0.x expires after 24 hours too.
+staged by 1.0.x expires after 24 hours too. An approved record written by 1.0.x has
+no decision time and never expires on its own (`fortytwo-gate deny` only acts on
+pending records).
 
 ## Clearing approvals — the `fortytwo-gate` CLI
 
@@ -177,7 +181,10 @@ Put this in the project's `.codex/hooks.json`:
 
 `--runtime codex` is required. Without it the hook behaves as on Claude Code and
 can emit `defer`, which Codex does not support. The project root comes from
-`CLAUDE_PROJECT_DIR` or `FORTYTWO_ROOT`; on Codex it must be an absolute path. If
+`CLAUDE_PROJECT_DIR`, else `FORTYTWO_ROOT` (the first one that is set and not
+blank wins); on Codex it must be an absolute path. An inherited `CLAUDE_PROJECT_DIR`
+in the environment that starts Codex therefore overrides `FORTYTWO_ROOT` and
+points the gate at that project's policy; unset it. If
 neither is set, or the value is relative, the hook denies every call. It never
 falls back to the call's working directory, because on Codex the agent chooses
 that directory.
@@ -199,16 +206,18 @@ audit log file, so nothing is written for them.
 
 One call that is identical in runtime, project root, session id, tool name, tool
 input, effective working directory and permission mode (the seven fields hashed by
-`approvalIdentity`). A retried call that differs in any of them is denied, and the
-approval stays unused.
+`approvalIdentity`). The retried call is a new call with a new id, so on Codex it
+is matched by this identity alone (`consumeMatching`), not by `tool_use_id`. A
+retried call that differs in any of them is denied, and the approval stays unused.
 
 Clear holds with `fortytwo-gate list|approve|deny` (run it from the project root),
 or with the `holds` helper below.
 
 ### Expiry
 
-A pending hold expires after 24 hours; an approved hold not used within 10 minutes
-expires. See "How an approval flows" for how and when expiry runs. An expired hold
+A pending hold expires after 24 hours; an approved hold expires 10 minutes after
+the decision if it was not used. An approved record written by 1.0.x has no decision
+time and never expires on its own. See "How an approval flows" for how and when expiry runs. An expired hold
 cannot be approved and no longer freezes the session.
 
 ### What the gate does not see
@@ -233,11 +242,16 @@ import { gateHookTrust, assertGateHookTrusted } from '@justfortytwo/gate/holds';
 const report = await gateHookTrust('/abs/path/to/project');
 // report.status: 'trusted' | 'untrusted' | 'missing'
 await assertGateHookTrusted('/abs/path/to/project', { requirePresent: true });
-// throws GateHookUntrustedError unless trusted; 'missing' also throws with requirePresent
+// throws GateHookUntrustedError when the hook is untrusted or missing
 ```
 
-Anything that cannot be confirmed (Codex does not answer, the reply is malformed,
-a hook file cannot be read) counts as `untrusted`, or makes the call reject.
+Without `requirePresent`, status `missing` resolves: a project with no gate hook
+wired passes the check while the gate is off. A service that expects the gate to
+be on must pass `requirePresent: true`.
+
+Anything that cannot be confirmed counts as `untrusted` or makes the call reject:
+Codex not answering, a reply that cannot be parsed, or any hook-file error Codex
+reports.
 
 ### File edits and `apply_patch`
 
@@ -252,12 +266,17 @@ manifest has it.
 
 ### Built-in guard
 
-On both runtimes, independent of the manifest, an edit (`Write`, `Edit`,
+On both runtimes, independent of the manifest, an edit tool call (`Write`, `Edit`,
 `NotebookEdit` or `apply_patch`) whose target is under `<root>/.gate/` or
-`<root>/.codex/` is `irreversible` and always needs approval. That protects the
-approvals and the hook wiring. Targets are resolved the way the operating system
-resolves them (symbolic links, including dangling ones, `..` and letter case), on
-a best-effort basis. A `GATE_APPROVALS` path outside `.gate/` is not covered:
+`<root>/.codex/` is `irreversible` and always needs approval. This covers edit
+tools only. A shell command that writes there (`echo … > .gate/approvals.jsonl`) is
+governed only by the `[bash]` patterns and the allowlist: do not allowlist shell
+commands that can write into those directories.
+
+Edit targets are resolved one path component at a time, as the operating system
+does (symbolic links including dangling ones, `..`, missing folders, letter case).
+A path that cannot be resolved (a link loop, a file used as a folder, an unreadable
+folder) counts as guarded. A `GATE_APPROVALS` path outside `.gate/` is not covered:
 list it under `[guard]`.
 
 ### The `holds` helper
@@ -302,7 +321,8 @@ characters with `detailCut` set.
 ## Upgrading from 1.0.x
 
 - Holds now expire: pending after 24 hours (including pending approvals written by
-  1.0.x), approved but unused after 10 minutes.
+  1.0.x), approved but unused 10 minutes after the decision. An approved record from
+  1.0.x has no decision time and never expires on its own.
 - Edits under `.gate/` and `.codex/` are always `irreversible`, on both runtimes.
 - On Claude Code a retried call must also match the staged call's identity.
 - On Codex, add `"apply_patch" = "internal"` to `[tiers]` of an existing manifest,
