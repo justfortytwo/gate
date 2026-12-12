@@ -18,7 +18,9 @@
 // process cwd. So the same files are used after the session changes directory.
 // On Codex the event's cwd is chosen by the agent for each call, so it could point
 // the gate at a policy and approvals of its own: with --runtime codex the root must
-// come from CLAUDE_PROJECT_DIR or FORTYTWO_ROOT, and without either every call is denied.
+// come from CLAUDE_PROJECT_DIR or FORTYTWO_ROOT, as an absolute path; without
+// either, or with a relative one, every call is denied. Both values are trimmed and
+// a whitespace-only value counts as unset (on both runtimes).
 // FORTYTWO_RUN_ID, when set, is recorded on every hold this process stages.
 //
 // Configuration (all optional, resolved relative to the project root):
@@ -32,7 +34,7 @@
 //                          (default: 5000)
 
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { loadManifest, decide, type Decision } from './gate.js';
 import { JsonlApprovalStore, approvalsPath } from './approval-store.js';
 import { FileLockTimeoutError } from './file-lock.js';
@@ -93,9 +95,14 @@ async function main(): Promise<void> {
   }
 
   try {
-    const configuredRoot = process.env.CLAUDE_PROJECT_DIR || process.env.FORTYTWO_ROOT;
+    // Values are trimmed; whitespace-only counts as unset.
+    const configuredRoot = process.env.CLAUDE_PROJECT_DIR?.trim() || process.env.FORTYTWO_ROOT?.trim();
     if (runtime === 'codex' && !configuredRoot) {
       emit('deny', 'gate error (fail-closed): FORTYTWO_ROOT is not set; the gate cannot locate the project policy on Codex.');
+      return;
+    }
+    if (runtime === 'codex' && !isAbsolute(configuredRoot!)) {
+      emit('deny', 'gate error (fail-closed): FORTYTWO_ROOT must be an absolute path.');
       return;
     }
     const root = resolve(configuredRoot || evt.cwd || process.cwd());

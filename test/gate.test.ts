@@ -223,6 +223,67 @@ files = []
       expect(classify(bare, 'Write', { file_path: '.codexrc' }, '/proj')).toBe('internal');
     });
   });
+  describe('dangling symbolic links', () => {
+    const g = parseManifest(`
+default_tier = "external"
+[tiers]
+"Write" = "internal"
+"apply_patch" = "internal"
+[guard]
+files = [".env"]
+`);
+    let base: string;
+    beforeEach(() => {
+      base = mkdtempSync(join(tmpdir(), 'gate-dangle-'));
+      mkdirSync(join(base, '.gate'));
+      mkdirSync(join(base, '.codex'));
+    });
+    const done = () => rmSync(base, { recursive: true, force: true });
+
+    it('guards a dangling link to a file not yet created under .gate/', () => {
+      try {
+        symlinkSync(join(base, '.gate', 'approvals.jsonl'), join(base, 'f'));
+        expect(classify(g, 'Write', { file_path: 'f' }, base)).toBe('irreversible');
+        symlinkSync('.gate/approvals.jsonl', join(base, 'rel'));
+        expect(classify(g, 'Write', { file_path: 'rel' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('guards a dangling link to a manifest-guarded file', () => {
+      try {
+        symlinkSync('.env', join(base, 'f'));
+        expect(classify(g, 'Write', { file_path: 'f' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('follows a chain of links (a -> b -> .codex/hooks.json)', () => {
+      try {
+        mkdirSync(join(base, 'sub'));
+        symlinkSync('.codex/hooks.json', join(base, 'b'));
+        symlinkSync('../b', join(base, 'sub', 'a'));
+        expect(classify(g, 'Write', { file_path: 'sub/a' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('guards a link loop', () => {
+      try {
+        symlinkSync('y', join(base, 'x'));
+        symlinkSync('x', join(base, 'y'));
+        expect(classify(g, 'Write', { file_path: 'x' }, base)).toBe('irreversible');
+        expect(classify(g, 'Write', { file_path: 'x/below.txt' }, base)).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('leaves a dangling link to an unguarded path at the manifest tier', () => {
+      try {
+        symlinkSync('notes/new.md', join(base, 'f'));
+        expect(classify(g, 'Write', { file_path: 'f' }, base)).toBe('internal');
+      } finally { done(); }
+    });
+    it('guards an apply_patch that adds a file through a dangling link', () => {
+      try {
+        symlinkSync('.gate/approvals.jsonl', join(base, 'f'));
+        expect(classify(g, 'apply_patch', { command: '*** Begin Patch\n*** Add File: f\n+{}\n*** End Patch' }, base))
+          .toBe('irreversible');
+      } finally { done(); }
+    });
+  });
   describe('apply_patch', () => {
     const g = parseManifest(`
 default_tier = "external"

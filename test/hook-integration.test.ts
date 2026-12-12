@@ -156,6 +156,33 @@ describe('gate-hook (subprocess)', () => {
       expect(readdirSync(dir).sort()).toEqual(['.claude']);
     });
 
+    it('treats a whitespace-only root as unset', () => {
+      const dir = newProject();
+      const d = hook(codexEvt({}, dir), dir, { FORTYTWO_ROOT: '  \t', CLAUDE_PROJECT_DIR: ' ' }, ['--runtime', 'codex']);
+      expect(d.permissionDecision).toBe('deny');
+      expect(d.permissionDecisionReason).toBe(
+        'gate error (fail-closed): FORTYTWO_ROOT is not set; the gate cannot locate the project policy on Codex.',
+      );
+      expect(existsSync(join(dir, '.gate'))).toBe(false);
+    });
+
+    it('denies a relative root', () => {
+      const dir = newProject();
+      for (const env of [{ FORTYTWO_ROOT: '.' }, { CLAUDE_PROJECT_DIR: 'proj' }]) {
+        const d = hook(codexEvt({}, dir), dir, env, ['--runtime', 'codex']);
+        expect(d.permissionDecision).toBe('deny');
+        expect(d.permissionDecisionReason).toBe('gate error (fail-closed): FORTYTWO_ROOT must be an absolute path.');
+      }
+      expect(existsSync(join(dir, '.gate'))).toBe(false);
+    });
+
+    it('trims a root value', () => {
+      const dir = newProject();
+      const d = hook(codexEvt({}, dir), dir, { FORTYTWO_ROOT: ` ${dir} ` }, ['--runtime', 'codex']);
+      expect(d.permissionDecisionReason).toMatch(/^HELD - /);
+      expect(existsSync(join(dir, '.gate', 'approvals.jsonl'))).toBe(true);
+    });
+
     it('uses CLAUDE_PROJECT_DIR as the root when FORTYTWO_ROOT is unset', () => {
       const dir = newProject();
       const sub = join(dir, 'pkg');

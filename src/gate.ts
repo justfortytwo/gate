@@ -12,7 +12,7 @@
 //   implementation (see its gate-approval-store.ts) and wires it in. The gate
 //   ships only the in-memory + JSONL stores below so it stands alone.
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { bashAllowlistPath, findBashAllowlistMatch } from './bash-allowlist.js';
 import {
@@ -238,25 +238,46 @@ export function patchTargets(patch: string): string[] {
   return out;
 }
 
+/** Symbolic links followed while resolving one path before it counts as a loop. */
+const MAX_LINK_HOPS = 40;
+
 /**
- * `abs` with symbolic links resolved: realpath of its deepest existing ancestor
- * plus the part that does not exist yet (a file about to be created). The native
- * realpath also returns the on-disk letter case (macOS), so `/X/PROJ` and `/x/proj`
- * resolve alike.
+ * `abs` with symbolic links resolved: realpath when the whole path exists;
+ * otherwise its parent resolved the same way, plus the last component, and when
+ * that component is a symbolic link whose target does not exist (yet) the link is
+ * followed, so writing through it is placed where the file would be created. A
+ * relative link target resolves against the link's directory. Undefined when the
+ * links loop or exceed MAX_LINK_HOPS: the caller treats that path as guarded. The
+ * native realpath also returns the on-disk letter case (macOS), so `/X/PROJ` and
+ * `/x/proj` resolve alike.
  */
-function realish(abs: string): string {
-  let dir = abs;
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return join(realpathSync.native(dir), ...tail);
-    } catch {
-      const parent = dirname(dir);
-      if (parent === dir) return abs;
-      tail.unshift(basename(dir));
-      dir = parent;
-    }
+function realish(abs: string, hops: { n: number } = { n: 0 }): string | undefined {
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    // Missing, dangling, looping or unreadable: resolve it piece by piece.
   }
+  const parent = dirname(abs);
+  if (parent === abs) return abs;
+  const realParent = realish(parent, hops);
+  if (realParent === undefined) return undefined;
+  const leaf = join(realParent, basename(abs));
+  let isLink = false;
+  try {
+    isLink = lstatSync(leaf).isSymbolicLink();
+  } catch {
+    return leaf; // does not exist: a file about to be created
+  }
+  if (!isLink) return leaf;
+  hops.n += 1;
+  if (hops.n > MAX_LINK_HOPS) return undefined;
+  let target: string;
+  try {
+    target = readlinkSync(leaf);
+  } catch {
+    return undefined;
+  }
+  return realish(resolve(realParent, target), hops);
 }
 
 /** `abs` relative to `root` with forward slashes, or null when it is outside. */
@@ -284,6 +305,8 @@ function guarded(m: Manifest, target: string, root: string, toolCwd: string): bo
   const abs = isAbsolute(target) ? resolve(target) : resolve(toolCwd, target);
   const realRoot = realish(root);
   const realAbs = realish(abs);
+  // A link loop cannot be placed anywhere; fail closed.
+  if (realRoot === undefined || realAbs === undefined) return true;
   // Also placed case-folded: on a case-insensitive filesystem a path may name the
   // root in another letter case and still land inside it.
   for (const rel of [
