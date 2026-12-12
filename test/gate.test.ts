@@ -597,11 +597,19 @@ describe('decide — claude approval identity', () => {
     expect((await jstore.getByToolUseId('tu_id'))?.status).toBe('executed');
   });
 
-  it('denies, without consuming, an approved record from another working directory', async () => {
+  it('consumes the approval on resume even when cwd and permission mode changed', async () => {
+    await decide(m, { ...ext(), toolCwd: join(dir, 'sub'), permissionMode: 'default' }, { store: jstore });
+    await jstore.setDecisionByToolUseId('tu_id', 'approved');
+    const d = await decide(m, { ...ext(), toolCwd: dir, permissionMode: 'acceptEdits' }, { store: jstore });
+    expect(d.permission).toBe('allow');
+    expect((await jstore.getByToolUseId('tu_id'))?.status).toBe('executed');
+  });
+
+  it('denies, without consuming, an approved record whose tool input differs', async () => {
     await decide(m, ext(), { store: jstore });
     await jstore.setDecisionByToolUseId('tu_id', 'approved');
     const id = (await jstore.getByToolUseId('tu_id'))!.id;
-    const d = await decide(m, { ...ext(), toolCwd: join(dir, 'sub') }, { store: jstore });
+    const d = await decide(m, { ...ext(), toolInput: { to: 'someone-else' } }, { store: jstore });
     expect(d).toMatchObject({ permission: 'deny', reason: `[external] This call does not match approval #${id}.` });
     expect((await jstore.getByToolUseId('tu_id'))?.status).toBe('approved');
   });

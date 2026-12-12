@@ -116,9 +116,11 @@ serves Codex when started with `--runtime codex` (see [Codex](#codex)).
 
 An approval covers the identical call only. On Claude Code the re-fired call is
 matched by `tool_use_id` and must also agree with the staged call on runtime, project root,
-session id, tool name, tool input, effective working directory and permission mode;
-a retry that differs in any of them is denied and the approval stays unused. Holds
-staged by 1.0.x carry no such identity and behave as before. (On Codex the retry
+session id, tool name and tool input; a retry that differs in any of them is denied
+and the approval stays unused. The working directory and permission mode are not
+compared on Claude Code: the `tool_use_id` already pins the call, and a resumed
+session may report a different directory or mode. Holds staged by 1.0.x carry no
+such identity and behave as before. (On Codex the retry
 is a new call with a new id, so it is matched by this identity alone; see
 [Codex](#codex).)
 
@@ -204,9 +206,10 @@ audit log file, so nothing is written for them.
 
 ### What an approval covers
 
-One call that is identical in runtime, project root, session id, tool name, tool
-input, effective working directory and permission mode (the seven fields hashed by
-`approvalIdentity`). The retried call is a new call with a new id, so on Codex it
+On Codex: one call that is identical in runtime, project root, session id, tool
+name, tool input, effective working directory and permission mode (the seven fields
+hashed by `approvalIdentity`). (On Claude Code: runtime, project root, session id,
+tool name and tool input, plus the `tool_use_id` match.) The retried call is a new call with a new id, so on Codex it
 is matched by this identity alone (`consumeMatching`), not by `tool_use_id`. A
 retried call that differs in any of them is denied, and the approval stays unused.
 
@@ -324,7 +327,8 @@ characters with `detailCut` set.
   1.0.x), approved but unused 10 minutes after the decision. An approved record from
   1.0.x has no decision time and never expires on its own.
 - Edits under `.gate/` and `.codex/` are always `irreversible`, on both runtimes.
-- On Claude Code a retried call must also match the staged call's identity.
+- On Claude Code a retried call must also match the staged call's identity
+  (runtime, project root, session id, tool name and tool input).
 - On Codex, add `"apply_patch" = "internal"` to `[tiers]` of an existing manifest,
   or every file edit is held.
 

@@ -518,10 +518,17 @@ function locations(ctx: GateContext): { root: string; cwd: string } {
 function identityOf(ctx: GateContext, runtime: GateRuntime): string | undefined {
   if (!ctx.sessionId) return undefined;
   const { root, cwd } = locations(ctx);
+  // On Claude Code the resumed call is already pinned by tool_use_id, and nothing
+  // guarantees it reports the same cwd or permission mode (a service resumes with a
+  // fixed spawn cwd and no mode flag), so those two are left out of its identity.
+  // On Codex the retry is a new call matched by identity alone: both stay bound.
+  const claude = runtime === 'claude';
   try {
     return approvalIdentity({
-      runtime, root, cwd, sessionId: ctx.sessionId,
-      tool: ctx.toolName, input: ctx.toolInput, permissionMode: ctx.permissionMode ?? null,
+      runtime, root, sessionId: ctx.sessionId,
+      cwd: claude ? root : cwd,
+      permissionMode: claude ? null : ctx.permissionMode ?? null,
+      tool: ctx.toolName, input: ctx.toolInput,
     });
   } catch {
     return undefined;
