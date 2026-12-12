@@ -129,8 +129,9 @@ is not used within 10 minutes of the decision (`PENDING_TTL_MS`, `APPROVED_TTL_M
 whenever the store is read or written, so even `fortytwo-gate list` may rewrite
 the file, and each process measures the TTLs with its own clock. A pending approval
 staged by 1.0.x expires after 24 hours too. An approved record written by 1.0.x has
-no decision time and never expires on its own (`fortytwo-gate deny` only acts on
-pending records).
+no decision time and never expires on its own; clear it with
+`fortytwo-gate deny <tool_use_id>`, which also revokes an approved record that has
+not been used yet.
 
 ## Clearing approvals — the `fortytwo-gate` CLI
 
@@ -152,9 +153,11 @@ resolved store path so a mismatch is obvious; set `GATE_APPROVALS` to an absolut
 path to remove the ambiguity. With the package installed, invoke it as `fortytwo-gate`
 (or `npx @justfortytwo/gate`).
 
-`approve`/`deny` only act on a **pending** call — an already-consumed (executed),
-denied or expired one-shot is immutable, so an approval can never be resurrected
-into a second run.
+`approve` only acts on a **pending** call. `deny` acts on a pending call and also
+revokes an approved one that has not been used yet; this is how to clear an approved
+record written by 1.0.x, which never expires on its own. An already-consumed
+(executed), denied or expired one-shot is immutable, so an approval can never be
+resurrected into a second run.
 
 ## Codex
 

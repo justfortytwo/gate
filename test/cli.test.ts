@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryApprovalStore, JsonlApprovalStore, PENDING_TTL_MS, type ApprovalStore } from '../src/index.js';
@@ -145,6 +145,22 @@ describe('runCli', () => {
       const out = sink();
       await runCli(['list'], { store, out: out.write });
       expect(out.text()).toBe('pending  external     tu_1  mcp__messaging__send -> to=x');
+    });
+
+    it('deny clears an approved 1.0.x record that would never expire', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'gate-cli-'));
+      try {
+        const file = join(dir, 'a.jsonl');
+        const ts = '2025-01-01T00:00:00.000Z'; // long ago: an approved 1.0.x record has no decided_at
+        writeFileSync(file, `${JSON.stringify({
+          id: 'pa_old', tool: 'Bash', target: 'cmd=x', payload: { command: 'x' }, tier: 'external',
+          tool_use_id: 'tu_old', session_id: 's', status: 'approved', created_at: ts, updated_at: ts,
+        })}\n`);
+        const store = new JsonlApprovalStore(file);
+        expect((await store.getByToolUseId('tu_old'))?.status).toBe('approved');
+        expect(await runCli(['deny', 'tu_old'], { store, out: sink().write })).toBe(0);
+        expect((await store.getByToolUseId('tu_old'))?.status).toBe('denied');
+      } finally { rmSync(dir, { recursive: true, force: true }); }
     });
 
     it('approve of an expired hold exits 1 and leaves it expired', async () => {
