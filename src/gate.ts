@@ -189,6 +189,27 @@ function editTargets(toolInput: Record<string, unknown>): string[] {
     .filter((v): v is string => typeof v === 'string' && v.length > 0);
 }
 
+const PATCH_MARKERS = ['*** Add File:', '*** Update File:', '*** Delete File:', '*** Move to:'];
+
+/**
+ * Paths named by a Codex `apply_patch` body: the lines starting `*** Add File:`,
+ * `*** Update File:`, `*** Delete File:` or `*** Move to:` (after optional leading whitespace, as the Codex parser trims lines), trimmed,
+ * in order. A marker with an empty path names nothing. Matching is line-based and
+ * does not require a well-formed patch: a content line mistaken for a marker only
+ * over-guards.
+ */
+export function patchTargets(patch: string): string[] {
+  const out: string[] = [];
+  for (const raw of patch.split('\n')) {
+    const line = raw.trimStart();
+    const marker = PATCH_MARKERS.find((mk) => line.startsWith(mk));
+    if (!marker) continue;
+    const path = line.slice(marker.length).trim();
+    if (path.length > 0) out.push(path);
+  }
+  return out;
+}
+
 /**
  * `abs` with symbolic links resolved: realpath of its deepest existing ancestor
  * plus the part that does not exist yet (a file about to be created).
@@ -248,6 +269,17 @@ export function classify(
     const root = resolve(cwd ?? '.');
     const base = toolCwd ? resolve(toolCwd) : root;
     if (editTargets(toolInput).some((t) => guarded(m, t, root, base))) return 'irreversible';
+  }
+  //    Codex edits through `apply_patch`; every file section is an edit target.
+  //    A patch naming no target cannot be checked, so it is held at external.
+  if (toolName === 'apply_patch') {
+    const patch = toolInput['command'];
+    const targets = typeof patch === 'string' ? patchTargets(patch) : [];
+    const root = resolve(cwd ?? '.');
+    const base = toolCwd ? resolve(toolCwd) : root;
+    if (targets.some((t) => guarded(m, t, root, base))) return 'irreversible';
+    const manifestTier = m.tiers.get(toolName) ?? m.defaultTier;
+    return targets.length === 0 && RANK[manifestTier] < RANK.external ? 'external' : manifestTier;
   }
   // 2. Bash: the base tier is the FLOOR; [bash] patterns only ever elevate.
   //    Bash fails closed — an unmatched command stays at the base tier (external,

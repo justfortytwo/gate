@@ -10,6 +10,7 @@ import {
   type Manifest,
   type ApprovalStore,
 } from '../src/index.js';
+import { patchTargets } from '../src/gate.js';
 
 const MANIFEST_SRC = `
 default_tier = "external"
@@ -166,6 +167,67 @@ outside_project = true
       } finally {
         rmSync(base, { recursive: true, force: true });
       }
+    });
+  });
+  describe('apply_patch', () => {
+    const g = parseManifest(`
+default_tier = "external"
+[tiers]
+"apply_patch" = "internal"
+[guard]
+files = [".env", ".claude/policy/capabilities.toml", ".gate/"]
+outside_project = true
+`);
+    const patch = (...lines: string[]) => ({ command: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+    it('patchTargets lists every marker kind in order, trimmed, CRLF-safe', () => {
+      const src = [
+        '*** Begin Patch',
+        '*** Add File:  a.txt ',
+        '+x',
+        '*** Update File: b.txt\r',
+        '*** Move to: c.txt',
+        '@@',
+        '-a',
+        '+b',
+        '*** Delete File: d.txt',
+        '*** End Patch',
+      ].join('\n');
+      expect(patchTargets(src)).toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt']);
+      expect(patchTargets(src.split('\n').join('\r\n'))).toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt']);
+      expect(patchTargets('  *** Update File: indented.txt')).toEqual(['indented.txt']);
+      expect(patchTargets('*** Update File:   ')).toEqual([]);
+    });
+    it('uses the manifest tier for an unguarded patch', () => {
+      expect(classify(g, 'apply_patch', patch('*** Update File: src/a.ts', '@@', '-a', '+b'), '/proj')).toBe('internal');
+    });
+    it('guards added, moved and deleted targets', () => {
+      expect(classify(g, 'apply_patch', patch('*** Add File: .claude/policy/capabilities.toml', '+x'), '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', patch('*** Update File: a.txt', '*** Move to: .env'), '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', patch('*** Delete File: .ENV'), '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', patch('*** Update File: .gate/approvals.jsonl'), '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', patch('*** Add File: ../outside', '+x'), '/proj')).toBe('irreversible');
+    });
+    it('guards when any one of several targets is guarded, with CRLF', () => {
+      const cmd = ['*** Begin Patch', '*** Add File: ok.txt', '+x', '*** Add File: .env', '+y', '*** End Patch'].join('\r\n');
+      expect(classify(g, 'apply_patch', { command: cmd }, '/proj')).toBe('irreversible');
+    });
+    it('resolves relative targets against toolCwd', () => {
+      expect(classify(g, 'apply_patch', patch('*** Update File: ../.env'), '/proj', '/proj/sub')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', patch('*** Update File: .env'), '/proj', '/proj/sub')).toBe('internal');
+    });
+    it('guards an indented marker (the Codex parser trims lines)', () => {
+      expect(classify(g, 'apply_patch', patch('  *** Update File: .env'), '/proj')).toBe('irreversible');
+    });
+    it('holds a patch that names no target at external or above', () => {
+      expect(classify(g, 'apply_patch', { command: 'no markers here' }, '/proj')).toBe('external');
+      expect(classify(g, 'apply_patch', {}, '/proj')).toBe('external');
+      expect(classify(g, 'apply_patch', { command: 42 }, '/proj')).toBe('external');
+      expect(classify(g, 'apply_patch', patch('*** Update File: '), '/proj')).toBe('external');
+    });
+    it('never lowers a higher manifest tier', () => {
+      const h = parseManifest('[tiers]\n"apply_patch" = "irreversible"\n');
+      expect(classify(h, 'apply_patch', { command: 'x' })).toBe('irreversible');
+      expect(classify(h, 'apply_patch', patch('*** Update File: a.ts'))).toBe('irreversible');
     });
   });
   it('unknown tools fall back to the default tier', () => {
