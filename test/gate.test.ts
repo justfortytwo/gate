@@ -207,6 +207,8 @@ outside_project = true
       expect(patchTargets('*** Add File: a.txt\r*** Add File: b.txt')).toEqual(['a.txt', 'b.txt']);
       expect(patchTargets('*** Add File: a.txt\u2028*** Add File: b.txt\u2029*** Add File: c.txt'))
         .toEqual(['a.txt', 'b.txt', 'c.txt']);
+      expect(patchTargets('\u0085*** Update File: nel.txt\u0085')).toEqual(['nel.txt']);
+      expect(patchTargets('*** Add File: a.txt\u0085*** Add File: b.txt')).toEqual(['a.txt', 'b.txt']);
       expect(patchTargets('*** Delete File: old.txt\n*** Move to: new.txt')).toEqual(['old.txt', 'new.txt']);
     });
     it('guards an indented, odd-case or CR-separated marker', () => {
