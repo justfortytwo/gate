@@ -1,7 +1,7 @@
 // Real processes racing on holds in one JSONL store: one hold per session, one
 // consumption per approval, and no record lost to a concurrent decision.
-import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn, execFileSync } from 'node:child_process';
+import { describe, it, expect } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,10 +10,6 @@ import { JsonlApprovalStore } from '../src/approval-store.js';
 
 const ROOT = process.cwd();
 const STORE = pathToFileURL(join(ROOT, 'dist', 'approval-store.js')).href;
-
-beforeAll(() => {
-  execFileSync('npx', ['tsc'], { cwd: ROOT, stdio: 'ignore' });
-}, 120_000);
 
 function tmpFile(): string {
   return join(mkdtempSync(join(tmpdir(), 'gate-hold-race-')), 'approvals.jsonl');

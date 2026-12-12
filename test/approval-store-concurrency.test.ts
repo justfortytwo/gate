@@ -1,7 +1,7 @@
 // Real processes racing on one JSONL approval store: the one-shot must hold across
 // processes, and a decision must never overwrite a record staged at the same time.
-import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn, execFileSync } from 'node:child_process';
+import { describe, it, expect } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,10 +10,6 @@ import { JsonlApprovalStore } from '../src/index.js';
 
 const ROOT = process.cwd();
 const INDEX = pathToFileURL(join(ROOT, 'dist', 'index.js')).href;
-
-beforeAll(() => {
-  execFileSync('npx', ['tsc'], { cwd: ROOT, stdio: 'ignore' });
-}, 120_000);
 
 function tmpFile(): string {
   return join(mkdtempSync(join(tmpdir(), 'gate-race-')), 'approvals.jsonl');

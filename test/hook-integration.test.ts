@@ -1,8 +1,8 @@
 // End-to-end: drive the REAL built artifacts as subprocesses, the way Claude Code
 // runs them — gate-hook.js reads a PreToolUse event on stdin and prints a
 // permissionDecision; the gate CLI clears a deferred approval out of band.
-import { describe, it, expect, beforeAll } from 'vitest';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,11 +45,6 @@ function cli(args: string[], cwd: string) {
 const evt = (over: Record<string, unknown>, cwd: string) => ({
   hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: {}, cwd, ...over,
 });
-
-beforeAll(() => {
-  // Build so the test exercises current source even on a fresh checkout.
-  execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc')], { cwd: ROOT });
-}, 60000);
 
 describe('gate-hook (subprocess)', () => {
   it('auto-tier tool is allowed', () => {
