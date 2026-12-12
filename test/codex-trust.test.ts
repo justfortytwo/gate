@@ -39,6 +39,14 @@ function alive(pid: number): boolean {
   }
 }
 
+// A child killed before it wrote its pidfile was never alive: that counts as gone.
+async function childGone(pidfile: string): Promise<boolean> {
+  if (!existsSync(pidfile)) await new Promise((r) => setTimeout(r, 300));
+  if (!existsSync(pidfile)) return true;
+  const text = readFileSync(pidfile, 'utf8');
+  return text === '' ? true : gone(Number(text));
+}
+
 async function gone(pid: number): Promise<boolean> {
   for (let i = 0; i < 60; i++) {
     if (!alive(pid)) return true;
@@ -48,6 +56,11 @@ async function gone(pid: number): Promise<boolean> {
 }
 
 const pidfiles: string[] = [];
+function newPidfile(): string {
+  const f = join(mkdtempSync(join(tmpdir(), 'gate-trust-pid-')), 'pid');
+  pidfiles.push(f);
+  return f;
+}
 afterEach(() => {
   for (const f of pidfiles.splice(0)) {
     if (!existsSync(f)) continue;
@@ -128,7 +141,7 @@ describe('gateHookTrust', () => {
     ];
     const env = { FAKE_HOOKS: JSON.stringify(hooks) };
     const report = await trust(env);
-    expect(report).toEqual({ status: 'missing', hooks: [] });
+    expect(report).toEqual({ status: 'missing', hooks: [], errors: [] });
     const r = run(env);
     await expect(assertGateHookTrusted(r.root, { ...r.opts, env: r.env })).resolves.toBeUndefined();
   });
@@ -148,28 +161,27 @@ describe('gateHookTrust', () => {
   });
 
   it('rejects on timeout and the child is gone', async () => {
-    const pidfile = join(mkdtempSync(join(tmpdir(), 'gate-trust-pid-')), 'pid');
-    pidfiles.push(pidfile);
+    const pidfile = newPidfile();
     await expect(trust({ FAKE_MODE: 'silent', FAKE_PIDFILE: pidfile }, { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
-    expect(await gone(Number(readFileSync(pidfile, 'utf8')))).toBe(true);
+    expect(await childGone(pidfile)).toBe(true);
   });
 
   it('kills the child after a successful answer', async () => {
-    const pidfile = join(mkdtempSync(join(tmpdir(), 'gate-trust-pid-')), 'pid');
-    pidfiles.push(pidfile);
+    const pidfile = newPidfile();
     await trust({ FAKE_PIDFILE: pidfile, FAKE_HOOKS: JSON.stringify([gate()]) });
-    expect(await gone(Number(readFileSync(pidfile, 'utf8')))).toBe(true);
+    expect(await childGone(pidfile)).toBe(true);
   });
 
   it('rejects on an error reply and kills the child', async () => {
-    const pidfile = join(mkdtempSync(join(tmpdir(), 'gate-trust-pid-')), 'pid');
-    pidfiles.push(pidfile);
+    const pidfile = newPidfile();
     await expect(trust({ FAKE_MODE: 'error', FAKE_PIDFILE: pidfile })).rejects.toThrow(/boom/);
-    expect(await gone(Number(readFileSync(pidfile, 'utf8')))).toBe(true);
+    expect(await childGone(pidfile)).toBe(true);
   });
 
-  it('rejects when the child exits early', async () => {
-    await expect(trust({ FAKE_MODE: 'exit' })).rejects.toThrow(/exit/i);
+  it('rejects when the child exits early and the child is gone', async () => {
+    const pidfile = newPidfile();
+    await expect(trust({ FAKE_MODE: 'exit', FAKE_PIDFILE: pidfile })).rejects.toThrow(/exit/i);
+    expect(await childGone(pidfile)).toBe(true);
   });
 
   it('rejects when the binary is missing', async () => {
@@ -180,6 +192,73 @@ describe('gateHookTrust', () => {
     const root = mkdtempSync(join(tmpdir(), 'gate-trust-'));
     const env = { ...process.env, CODEX_BIN: FIXTURE, FAKE_HOOKS: JSON.stringify([gate()]) } as NodeJS.ProcessEnv;
     expect((await gateHookTrust(root, { env })).status).toBe('trusted');
+  });
+
+  const MALFORMED: Array<[string, string]> = [
+    ['no result and no error', '{}'],
+    ['an empty result', '{"result":{}}'],
+    ['a string data', '{"result":{"data":"x"}}'],
+    ['an entry that is not an object', '{"result":{"data":["x"]}}'],
+    ['an entry without a hooks array', '{"result":{"data":[{"cwd":"/a"}]}}'],
+    ['a null result', '{"result":null}'],
+    ['a string error', '{"error":"boom"}'],
+    ['an error next to a good result', '{"error":{"message":"x"},"result":{"data":[]}}'],
+  ];
+  for (const [name, reply] of MALFORMED) {
+    it(`rejects a hooks/list reply with ${name} and the child is gone`, async () => {
+      const pidfile = newPidfile();
+      await expect(trust({ FAKE_REPLY: reply, FAKE_PIDFILE: pidfile })).rejects.toThrow();
+      expect(await childGone(pidfile)).toBe(true);
+    });
+  }
+
+  it('rejects when the initialize reply carries an error and the child is gone', async () => {
+    const pidfile = newPidfile();
+    await expect(trust({ FAKE_INIT: '{"error":"nope"}', FAKE_PIDFILE: pidfile })).rejects.toThrow();
+    expect(await childGone(pidfile)).toBe(true);
+  });
+
+  it('matches eventName and handlerType case-insensitively, ignoring _ and -', async () => {
+    for (const eventName of ['preToolUse', 'PreToolUse', 'pre_tool_use', 'PRE-TOOL-USE']) {
+      const report = await trust({ FAKE_HOOKS: JSON.stringify([gate({ eventName, handlerType: 'Command' })]) });
+      expect(report.status, eventName).toBe('trusted');
+    }
+    expect((await trust({ FAKE_HOOKS: JSON.stringify([gate({ eventName: 'post_tool_use' })]) })).status).toBe('missing');
+  });
+
+  it('reports untrusted with the errors when an entry has errors and no gate hook is listed', async () => {
+    const entries = [{ cwd: '/a', hooks: [], errors: [{ path: '/a/hooks.json', message: 'bad json' }, 'plain'], warnings: [] }];
+    const report = await trust({ FAKE_ENTRIES: JSON.stringify(entries) });
+    expect(report.status).toBe('untrusted');
+    expect(report.errors).toEqual(['/a/hooks.json: bad json', '"plain"']);
+  });
+
+  it('reports untrusted with the errors when an entry has errors and a trusted gate hook is listed', async () => {
+    const entries = [{ cwd: '/a', hooks: [gate()], errors: [{ path: 'p', message: 'm' }], warnings: [] }];
+    const env = { FAKE_ENTRIES: JSON.stringify(entries) };
+    const report = await trust(env);
+    expect(report.status).toBe('untrusted');
+    expect(report.errors).toEqual(['p: m']);
+    const r = run(env);
+    const err = await assertGateHookTrusted(r.root, { ...r.opts, env: r.env }).catch((e: unknown) => e);
+    expect((err as Error).message).toContain('p: m');
+  });
+
+  it('has an empty errors list when nothing went wrong', async () => {
+    expect((await trust({ FAKE_HOOKS: JSON.stringify([gate()]) })).errors).toEqual([]);
+  });
+
+  it('requirePresent makes assert throw on a missing gate hook, default does not', async () => {
+    const env = { FAKE_HOOKS: '[]' };
+    const r = run(env);
+    await expect(assertGateHookTrusted(r.root, { ...r.opts, env: r.env })).resolves.toBeUndefined();
+    await expect(assertGateHookTrusted(r.root, { ...r.opts, env: r.env, requirePresent: false })).resolves.toBeUndefined();
+    const err = await assertGateHookTrusted(r.root, { ...r.opts, env: r.env, requirePresent: true }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GateHookUntrustedError);
+    expect((err as Error).message).toMatch(/no gate hook is configured for Codex in this project/i);
+    expect((err as GateHookUntrustedError).report.status).toBe('missing');
+    const ok = run({ FAKE_HOOKS: JSON.stringify([gate()]) });
+    await expect(assertGateHookTrusted(ok.root, { ...ok.opts, env: ok.env, requirePresent: true })).resolves.toBeUndefined();
   });
 });
 

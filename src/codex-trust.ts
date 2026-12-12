@@ -11,6 +11,8 @@ export type GateHookTrust = 'trusted' | 'untrusted' | 'missing';
 export interface GateHookReport {
   status: GateHookTrust;
   hooks: Array<{ key: string; trustStatus: string; enabled: boolean; command: string }>;
+  /** Hook files Codex could not read: "<path>: <message>", else the item as JSON. */
+  errors: string[];
 }
 
 export interface GateHookTrustOptions {
@@ -20,14 +22,24 @@ export interface GateHookTrustOptions {
   spawn?: typeof nodeSpawn;
 }
 
+export interface AssertGateHookOptions extends GateHookTrustOptions {
+  /** When true a 'missing' gate hook also throws. Default false. */
+  requirePresent?: boolean;
+}
+
 export class GateHookUntrustedError extends Error {
   readonly report: GateHookReport;
   constructor(report: GateHookReport) {
-    const keys = report.hooks.filter((h) => !isTrusted(h)).map((h) => h.key);
-    super(
-      `The gate hook is not trusted by Codex (${keys.join(', ') || 'unknown hook'}). ` +
-        'Review and trust the hook in Codex, then start again.',
-    );
+    let text: string;
+    if (report.status === 'missing') {
+      text = 'No gate hook is configured for Codex in this project.';
+    } else {
+      const keys = report.hooks.filter((h) => !isTrusted(h)).map((h) => h.key);
+      text = `The gate hook is not trusted by Codex${keys.length > 0 ? ` (${keys.join(', ')})` : ''}.`;
+      if (report.errors.length > 0) text += ` Codex could not read hook files: ${report.errors.join('; ')}.`;
+      text += ' Review and trust the hook in Codex, then start again.';
+    }
+    super(text);
     this.name = 'GateHookUntrustedError';
     this.report = report;
   }
@@ -54,21 +66,38 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function norm(v: unknown): string {
+  return typeof v === 'string' ? v.toLowerCase().replace(/[_-]/g, '') : '';
+}
+
+function describeError(item: unknown): string {
+  if (isRecord(item) && typeof item['path'] === 'string' && typeof item['message'] === 'string') {
+    return `${item['path']}: ${item['message']}`;
+  }
+  return JSON.stringify(item) ?? String(item);
+}
+
+/** Strict: anything that is not the documented shape throws, so the caller rejects. */
 function collect(result: unknown): GateHookReport {
-  const data = isRecord(result) && Array.isArray(result['data']) ? (result['data'] as unknown[]) : [];
+  if (!isRecord(result) || !Array.isArray(result['data'])) {
+    throw new Error('codex app-server answered hooks/list with an unexpected result');
+  }
   const hooks: GateHookReport['hooks'] = [];
-  let hadErrors = false;
-  for (const entry of data) {
-    if (!isRecord(entry)) continue;
-    const errors = entry['errors'];
-    const entryHasErrors = Array.isArray(errors) && errors.length > 0;
-    const list = Array.isArray(entry['hooks']) ? (entry['hooks'] as unknown[]) : [];
-    for (const h of list) {
+  const errors: string[] = [];
+  for (const entry of result['data'] as unknown[]) {
+    if (!isRecord(entry) || !Array.isArray(entry['hooks'])) {
+      throw new Error('codex app-server answered hooks/list with an unexpected entry');
+    }
+    const entryErrors = entry['errors'];
+    if (entryErrors !== undefined && !Array.isArray(entryErrors)) {
+      throw new Error('codex app-server answered hooks/list with an unexpected errors field');
+    }
+    for (const item of (entryErrors as unknown[] | undefined) ?? []) errors.push(describeError(item));
+    for (const h of entry['hooks'] as unknown[]) {
       if (!isRecord(h)) continue;
       const command = h['command'];
-      if (h['eventName'] !== 'preToolUse' || h['handlerType'] !== 'command') continue;
+      if (norm(h['eventName']) !== 'pretooluse' || norm(h['handlerType']) !== 'command') continue;
       if (typeof command !== 'string' || !command.includes('gate-hook')) continue;
-      if (entryHasErrors) hadErrors = true;
       hooks.push({
         key: typeof h['key'] === 'string' ? h['key'] : '',
         trustStatus: typeof h['trustStatus'] === 'string' ? h['trustStatus'] : 'unknown',
@@ -77,8 +106,9 @@ function collect(result: unknown): GateHookReport {
       });
     }
   }
-  if (hooks.length === 0) return { status: 'missing', hooks };
-  return { status: !hadErrors && hooks.every(isTrusted) ? 'trusted' : 'untrusted', hooks };
+  if (errors.length > 0) return { status: 'untrusted', hooks, errors };
+  if (hooks.length === 0) return { status: 'missing', hooks, errors };
+  return { status: hooks.every(isTrusted) ? 'trusted' : 'untrusted', hooks, errors };
 }
 
 export function gateHookTrust(root: string, opts: GateHookTrustOptions = {}): Promise<GateHookReport> {
@@ -148,17 +178,24 @@ export function gateHookTrust(root: string, opts: GateHookTrustOptions = {}): Pr
 
     const onMessage = (msg: unknown): void => {
       if (!isRecord(msg) || msg['id'] === undefined || msg['method'] !== undefined) return;
-      if (isRecord(msg['error'])) {
-        const m = msg['error']['message'];
-        fail(new Error(`codex app-server error: ${typeof m === 'string' ? m : JSON.stringify(msg['error'])}`));
+      if (msg['error'] !== undefined) {
+        const e = msg['error'];
+        const m = isRecord(e) ? e['message'] : undefined;
+        fail(new Error(`codex app-server error: ${typeof m === 'string' ? m : JSON.stringify(e)}`));
         return;
       }
       if (msg['id'] === 1) {
         send({ method: 'initialized' });
         send({ id: 2, method: 'hooks/list', params: { cwds: [root] } });
       } else if (msg['id'] === 2) {
-        const result = msg['result'];
-        finish(() => resolve(collect(result)));
+        let report: GateHookReport;
+        try {
+          report = collect(msg['result']);
+        } catch (e) {
+          fail(e instanceof Error ? e : new Error(String(e)));
+          return;
+        }
+        finish(() => resolve(report));
       }
     };
 
@@ -185,8 +222,8 @@ export function gateHookTrust(root: string, opts: GateHookTrustOptions = {}): Pr
   });
 }
 
-/** Resolves for 'trusted' and 'missing'; throws GateHookUntrustedError for 'untrusted'. */
-export async function assertGateHookTrusted(root: string, opts?: GateHookTrustOptions): Promise<void> {
+/** Resolves for 'trusted' (and 'missing' unless requirePresent); throws GateHookUntrustedError otherwise. */
+export async function assertGateHookTrusted(root: string, opts?: AssertGateHookOptions): Promise<void> {
   const report = await gateHookTrust(root, opts);
-  if (report.status === 'untrusted') throw new GateHookUntrustedError(report);
+  if (report.status === 'untrusted' || (report.status === 'missing' && opts?.requirePresent === true)) throw new GateHookUntrustedError(report);
 }
