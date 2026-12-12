@@ -1,7 +1,8 @@
 // The safety gate: a pure capability classifier plus a defer/allow/deny state
 // machine. Auto tiers (read/internal/draft) pass; external/irreversible calls are
-// deferred on first sight, staged as a one-shot approval, and only run after an
-// out-of-band approval is recorded. It is agent-agnostic: it talks to a pluggable
+// held on first sight (deferred on Claude Code; denied with the session frozen on
+// Codex), staged as a one-shot approval, and only run after an out-of-band
+// approval is recorded. It is agent-agnostic: it talks to a pluggable
 // ApprovalStore for the durable one-shot record and an optional AuditLogger for
 // the trail, so it carries no database or host-specific code itself.
 //
@@ -17,9 +18,13 @@ import { bashAllowlistPath, findBashAllowlistMatch } from './bash-allowlist.js';
 import {
   type ApprovalStore,
   type AuditLogger,
+  type HoldStore,
+  type PendingApproval,
   InMemoryApprovalStore,
   NullAuditLogger,
+  isHoldStore,
 } from './approval-store.js';
+import { approvalIdentity, type GateRuntime } from './identity.js';
 
 export type Tier = 'read' | 'internal' | 'draft' | 'external' | 'irreversible';
 const AUTO: ReadonlySet<Tier> = new Set(['read', 'internal', 'draft']);
@@ -47,12 +52,19 @@ export interface GateContext {
   /** Directory the tool itself resolves relative paths from (the session's cwd), when it differs from the root. */
   toolCwd?: string;
   bashAllowlistPath?: string;
+  /** The runtime that sent the call; default 'claude'. */
+  runtime?: GateRuntime;
+  turnId?: string;
+  runId?: string;
+  permissionMode?: string | null;
 }
 
 export interface Decision {
   permission: 'allow' | 'defer' | 'deny';
   tier: Tier;
   reason: string;
+  /** Set when this call staged a hold or was refused because of one. */
+  holdId?: string;
 }
 
 // --- minimal TOML parser (schema: default_tier, [tiers], [bash], [guard].files) ---
@@ -333,10 +345,13 @@ export interface DecideOptions {
 }
 
 /**
- * The defer/allow/deny state machine. Auto tiers pass. External/irreversible:
- * the first call defers + stages a pending approval; a re-fire after the approval
- * is recorded consumes the one-shot and allows; denied/already-executed calls are
- * denied.
+ * The gate's decision for one tool call. Auto tiers pass. External/irreversible
+ * calls are held for an out-of-band approval; how depends on the runtime:
+ *
+ * - Claude Code (default): the first call defers + stages a pending approval keyed
+ *   by tool_use_id; a re-fire after the approval is recorded consumes the one-shot
+ *   and allows; denied/already-executed calls are denied.
+ * - Codex (`runtime: 'codex'`), which has no defer: see decideCodex.
  */
 export async function decide(
   m: Manifest,
@@ -345,42 +360,52 @@ export async function decide(
 ): Promise<Decision> {
   const store = opts.store ?? defaultStore;
   const audit = opts.audit ?? new NullAuditLogger();
+  if (ctx.runtime === 'codex') return decideCodex(m, ctx, store, audit);
+  return decideClaude(m, ctx, store, audit);
+}
 
-  const tier = classify(m, ctx.toolName, ctx.toolInput, ctx.cwd, ctx.toolCwd);
-  const target = describeTarget(ctx.toolInput);
+/** Where the call runs: the project root and the directory the tool resolves paths from. */
+function locations(ctx: GateContext): { root: string; cwd: string } {
+  const root = resolve(ctx.cwd ?? '.');
+  return { root, cwd: ctx.toolCwd ? resolve(ctx.toolCwd) : root };
+}
 
+/** The call's approval identity, or undefined when it has no session or its input is not JSON. */
+function identityOf(ctx: GateContext, runtime: GateRuntime): string | undefined {
+  if (!ctx.sessionId) return undefined;
+  const { root, cwd } = locations(ctx);
+  try {
+    return approvalIdentity({
+      runtime, root, cwd, sessionId: ctx.sessionId,
+      tool: ctx.toolName, input: ctx.toolInput, permissionMode: ctx.permissionMode ?? null,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/** The hold fields shared by both runtimes; turn/run ids only when present. */
+function holdFields(ctx: GateContext, runtime: GateRuntime, identity: string | undefined) {
+  const { root, cwd } = locations(ctx);
+  return {
+    runtime, root, cwd,
+    permission_mode: ctx.permissionMode ?? null,
+    ...(ctx.turnId ? { turn_id: ctx.turnId } : {}),
+    ...(ctx.runId ? { run_id: ctx.runId } : {}),
+    ...(identity !== undefined ? { identity } : {}),
+  };
+}
+
+/**
+ * Auto tiers and allowlisted Bash commands pass without approval; undefined means
+ * the call needs one. Same rule on every runtime.
+ */
+async function passWithoutApproval(
+  m: Manifest, ctx: GateContext, tier: Tier, audit: AuditLogger,
+): Promise<Decision | undefined> {
   if (AUTO.has(tier)) {
     return { permission: 'allow', tier, reason: `[${tier}] auto` };
   }
-
-  // Existing deferred calls are authoritative: consume explicit approvals before
-  // consulting durable allowlists, so a pending/denied one-shot cannot be bypassed.
-  let existing;
-  if (ctx.toolUseId) existing = await store.getByToolUseId(ctx.toolUseId);
-
-  if (existing) {
-    if (existing.status === 'pending') {
-      return { permission: 'defer', tier, reason: `[${tier}] Still awaiting approval #${existing.id}.` };
-    }
-    if (existing.status === 'approved') {
-      const consumed = await store.markExecutedByToolUseId(ctx.toolUseId!);
-      if (consumed) {
-        await audit.log({
-          actor: ACTOR, kind: 'approval_decision',
-          content: `${ctx.toolName} -> ${target} (executed one-shot)`, approval_status: 'executed',
-          meta: { pending_id: existing.id, tier },
-        });
-        return { permission: 'allow', tier, reason: `[${tier}] One-shot approval consumed for #${existing.id}.` };
-      }
-      return { permission: 'deny', tier, reason: `[${tier}] Approval #${existing.id} already consumed.` };
-    }
-    // denied | executed | expired
-    return {
-      permission: 'deny', tier,
-      reason: `[${tier}] ${ctx.toolName} -> ${target} is ${existing.status} (#${existing.id}). Re-request approval if still needed.`,
-    };
-  }
-
   // Deny-always-wins: a command flagged by ANY [bash] elevation pattern (external
   // exfil like `curl --data`, `git push`, OR irreversible like `rm -rf`) can never
   // be satisfied by the allowlist — a broad glob (`git *`) must not launder
@@ -402,6 +427,65 @@ export async function decide(
       return { permission: 'allow', tier, reason: `[${tier}] Bash allowlist matched ${match.command_glob}` };
     }
   }
+  return undefined;
+}
+
+async function logConsumed(audit: AuditLogger, ctx: GateContext, target: string, id: string, tier: Tier): Promise<Decision> {
+  await audit.log({
+    actor: ACTOR, kind: 'approval_decision',
+    content: `${ctx.toolName} -> ${target} (executed one-shot)`, approval_status: 'executed',
+    meta: { pending_id: id, tier },
+  });
+  return { permission: 'allow', tier, reason: `[${tier}] One-shot approval consumed for #${id}.` };
+}
+
+async function logRequested(audit: AuditLogger, ctx: GateContext, target: string, id: string, tier: Tier): Promise<void> {
+  await audit.log({
+    actor: ACTOR, kind: 'approval_request',
+    content: `${ctx.toolName} -> ${target}`, approval_status: 'pending',
+    meta: { pending_id: id, tier },
+  });
+}
+
+async function decideClaude(
+  m: Manifest, ctx: GateContext, store: ApprovalStore, audit: AuditLogger,
+): Promise<Decision> {
+  const tier = classify(m, ctx.toolName, ctx.toolInput, ctx.cwd, ctx.toolCwd);
+  const target = describeTarget(ctx.toolInput);
+
+  if (AUTO.has(tier)) return (await passWithoutApproval(m, ctx, tier, audit))!;
+
+  // No identity when there is no session or the input is not JSON: such a call
+  // behaves as in 1.0.x and can only consume a record that has no identity either.
+  const identity = identityOf(ctx, 'claude');
+
+  // Existing deferred calls are authoritative: consume explicit approvals before
+  // consulting durable allowlists, so a pending/denied one-shot cannot be bypassed.
+  let existing;
+  if (ctx.toolUseId) existing = await store.getByToolUseId(ctx.toolUseId);
+
+  if (existing) {
+    if (existing.status === 'pending') {
+      return { permission: 'defer', tier, reason: `[${tier}] Still awaiting approval #${existing.id}.` };
+    }
+    if (existing.status === 'approved') {
+      // An approval covers one identical call; a record from 1.0.x has no identity.
+      if (existing.identity !== undefined && existing.identity !== identity) {
+        return { permission: 'deny', tier, reason: `[${tier}] This call does not match approval #${existing.id}.` };
+      }
+      const consumed = await store.markExecutedByToolUseId(ctx.toolUseId!);
+      if (consumed) return logConsumed(audit, ctx, target, existing.id, tier);
+      return { permission: 'deny', tier, reason: `[${tier}] Approval #${existing.id} already consumed.` };
+    }
+    // denied | executed | expired
+    return {
+      permission: 'deny', tier,
+      reason: `[${tier}] ${ctx.toolName} -> ${target} is ${existing.status} (#${existing.id}). Re-request approval if still needed.`,
+    };
+  }
+
+  const pass = await passWithoutApproval(m, ctx, tier, audit);
+  if (pass) return pass;
 
   // No prior record -> stage the approval and defer.
   if (!ctx.toolUseId) {
@@ -412,15 +496,85 @@ export async function decide(
   const id = await store.addPending({
     tool: ctx.toolName, target, payload: ctx.toolInput,
     tier, tool_use_id: ctx.toolUseId, session_id: ctx.sessionId ?? null,
+    ...holdFields(ctx, 'claude', identity),
   });
-  await audit.log({
-    actor: ACTOR, kind: 'approval_request',
-    content: `${ctx.toolName} -> ${target}`, approval_status: 'pending',
-    meta: { pending_id: id, tier },
-  });
+  await logRequested(audit, ctx, target, id, tier);
   return {
     permission: 'defer', tier,
     reason: `APPROVAL - [${tier}]\n${ctx.toolName} -> ${target}\nApprove once, allow by policy, or deny. Pending #${id}.`,
+  };
+}
+
+/**
+ * Codex has no defer and a hook deny does not end its turn, so a held call is
+ * denied and staged as a hold, and the session is FROZEN: every later call of the
+ * session is denied (staging nothing) until the owner decides. An approval covers
+ * exactly one call with the same identity (runtime, root, session, tool, input,
+ * cwd, permission mode). Any missing piece denies.
+ */
+async function decideCodex(
+  m: Manifest, ctx: GateContext, store: ApprovalStore, audit: AuditLogger,
+): Promise<Decision> {
+  // Classification is pure; it fills `tier` even where it cannot change the outcome.
+  const tier = classify(m, ctx.toolName, ctx.toolInput, ctx.cwd, ctx.toolCwd);
+  const target = describeTarget(ctx.toolInput);
+  const refuse = (why: string): Decision => ({ permission: 'deny', tier, reason: `[${tier}] ${ctx.toolName} denied: ${why}` });
+
+  if (!ctx.sessionId) return refuse('a Codex call needs a session_id.');
+  if (!ctx.toolUseId) return refuse('a Codex call needs a tool_use_id.');
+  if (!isHoldStore(store)) return refuse('the approval store cannot hold Codex calls.');
+  const sessionId = ctx.sessionId;
+
+  const identity = identityOf(ctx, 'codex');
+  if (identity === undefined) return refuse('the tool input is not plain JSON and cannot be approved.');
+
+  const frozen = async (hold: PendingApproval): Promise<Decision> => {
+    await audit.log({
+      actor: ACTOR, kind: 'frozen_call',
+      content: `${ctx.toolName} -> ${target}`, approval_status: hold.status,
+      meta: { pending_id: hold.id, tier, session_id: sessionId },
+    });
+    return {
+      permission: 'deny', tier, holdId: hold.id,
+      reason: `Session is waiting for the owner's decision on #${hold.id}. Do not call tools; end your turn now.`,
+    };
+  };
+
+  const held = await store.unresolvedForSession('codex', sessionId);
+  if (held) {
+    if (held.status === 'approved' && held.identity === identity && await store.consumeMatching(identity)) {
+      return logConsumed(audit, ctx, target, held.id, tier);
+    }
+    return frozen(held);
+  }
+
+  const pass = await passWithoutApproval(m, ctx, tier, audit);
+  if (pass) return pass;
+
+  return stageCodexHold(ctx, store, audit, { tier, target, sessionId, identity }, frozen);
+}
+
+async function stageCodexHold(
+  ctx: GateContext,
+  store: HoldStore,
+  audit: AuditLogger,
+  call: { tier: Tier; target: string; sessionId: string; identity: string },
+  frozen: (hold: PendingApproval) => Promise<Decision>,
+): Promise<Decision> {
+  const { tier, target, sessionId, identity } = call;
+  const staged = await store.stageHold({
+    tool: ctx.toolName, target, payload: ctx.toolInput,
+    tier, tool_use_id: ctx.toolUseId!, session_id: sessionId,
+    ...holdFields(ctx, 'codex', identity),
+    identity,
+  });
+  // Another call of the session staged a hold first: this one is frozen behind it.
+  if (!staged.staged) return frozen(staged.frozenBy);
+  const id = staged.hold.id;
+  await logRequested(audit, ctx, target, id, tier);
+  return {
+    permission: 'deny', tier, holdId: id,
+    reason: `HELD - [${tier}]\n${ctx.toolName} -> ${target}\nWaiting for the owner's approval (#${id}). Do not retry and do not call other tools; end your turn now.`,
   };
 }
 

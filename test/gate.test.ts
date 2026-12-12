@@ -11,6 +11,7 @@ import {
   type ApprovalStore,
 } from '../src/index.js';
 import { patchTargets } from '../src/gate.js';
+import { JsonlApprovalStore } from '../src/approval-store.js';
 
 const MANIFEST_SRC = `
 default_tier = "external"
@@ -328,5 +329,69 @@ default_tier = "internal"
       toolUseId: 'tu_ls', cwd: dir, bashAllowlistPath: allow,
     }, { store });
     expect(d.permission).toBe('allow');
+  });
+});
+
+describe('decide — claude approval identity', () => {
+  let dir: string;
+  let file: string;
+  let jstore: JsonlApprovalStore;
+  const ext = () => ({
+    toolName: 'mcp__messaging__send', toolInput: { to: 'x' }, toolUseId: 'tu_id',
+    sessionId: 'sess_c', cwd: dir, toolCwd: dir, permissionMode: 'default',
+  });
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'gate-id-'));
+    mkdirSync(join(dir, 'sub'));
+    file = join(dir, '.gate', 'approvals.jsonl');
+    jstore = new JsonlApprovalStore(file);
+  });
+
+  it('stages a claude hold with its identity and defers', async () => {
+    const d = await decide(m, { ...ext(), turnId: 'turn_c' }, { store: jstore });
+    expect(d.permission).toBe('defer');
+    const rec = await jstore.getByToolUseId('tu_id');
+    expect(rec).toMatchObject({ runtime: 'claude', root: dir, cwd: dir, permission_mode: 'default', turn_id: 'turn_c' });
+    expect(rec?.identity).toMatch(/^sha256:/);
+  });
+
+  it('allows an approved record whose identity matches', async () => {
+    await decide(m, ext(), { store: jstore });
+    await jstore.setDecisionByToolUseId('tu_id', 'approved');
+    expect((await decide(m, ext(), { store: jstore })).permission).toBe('allow');
+    expect((await jstore.getByToolUseId('tu_id'))?.status).toBe('executed');
+  });
+
+  it('denies, without consuming, an approved record from another working directory', async () => {
+    await decide(m, ext(), { store: jstore });
+    await jstore.setDecisionByToolUseId('tu_id', 'approved');
+    const id = (await jstore.getByToolUseId('tu_id'))!.id;
+    const d = await decide(m, { ...ext(), toolCwd: join(dir, 'sub') }, { store: jstore });
+    expect(d).toMatchObject({ permission: 'deny', reason: `[external] This call does not match approval #${id}.` });
+    expect((await jstore.getByToolUseId('tu_id'))?.status).toBe('approved');
+  });
+
+  it('allows an approved 1.0.x record without identity as before', async () => {
+    mkdirSync(join(dir, '.gate'), { recursive: true });
+    const ts = new Date().toISOString();
+    writeFileSync(file, `${JSON.stringify({
+      id: 'pa_old', tool: 'mcp__messaging__send', target: 'to=x', payload: { to: 'x' }, tier: 'external',
+      tool_use_id: 'tu_id', session_id: 'sess_c', status: 'approved', created_at: ts, updated_at: ts,
+    })}\n`);
+    const d = await decide(m, { ...ext(), toolCwd: join(dir, 'sub') }, { store: jstore });
+    expect(d.permission).toBe('allow');
+    expect((await jstore.getByToolUseId('tu_id'))?.status).toBe('executed');
+  });
+
+  it('stages without identity when the claude call has no session', async () => {
+    const d = await decide(m, { ...ext(), sessionId: undefined }, { store: jstore });
+    expect(d.permission).toBe('defer');
+    expect((await jstore.getByToolUseId('tu_id'))?.identity).toBeUndefined();
+  });
+
+  it('stages without identity when the input cannot be hashed', async () => {
+    // The in-memory store keeps the payload as an object; JSONL could not serialize it either way.
+    const d = await decide(m, { ...ext(), toolInput: { to: 'x', n: 1n as unknown as number } }, { store });
+    expect(d.permission).toBe('defer');
   });
 });

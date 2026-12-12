@@ -3,7 +3,7 @@
 // permissionDecision; the gate CLI clears a deferred approval out of band.
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,7 +19,7 @@ default_tier = "external"
 `;
 
 // The suite may itself run under Claude Code; the hook must only see what a test sets.
-const { CLAUDE_PROJECT_DIR: _ignored, ...BASE_ENV } = process.env;
+const { CLAUDE_PROJECT_DIR: _ignored, FORTYTWO_ROOT: _root, FORTYTWO_RUN_ID: _run, ...BASE_ENV } = process.env;
 
 function newProject(): string {
   const dir = mkdtempSync(join(tmpdir(), 'gate-e2e-'));
@@ -28,8 +28,8 @@ function newProject(): string {
   return dir;
 }
 
-function hook(event: Record<string, unknown>, cwd: string, env: Record<string, string> = {}) {
-  const r = spawnSync(process.execPath, [HOOK], {
+function hook(event: Record<string, unknown>, cwd: string, env: Record<string, string> = {}, args: string[] = []) {
+  const r = spawnSync(process.execPath, [HOOK, ...args], {
     input: JSON.stringify(event),
     cwd,
     encoding: 'utf8',
@@ -117,5 +117,42 @@ describe('gate-hook (subprocess)', () => {
     expect(hook(ext, sub, env).permissionDecision).toBe('defer');
     expect(cli(['approve', 'tu_sub'], dir).status).toBe(0);
     expect(hook(ext, sub, env).permissionDecision).toBe('allow');
+  });
+
+  describe('--runtime codex', () => {
+    const codexEvt = (over: Record<string, unknown>, cwd: string) => evt({
+      tool_name: 'mcp__messaging__send', tool_input: { to: 'x' }, tool_use_id: 'call_1',
+      session_id: 'sess_h', turn_id: 'turn_h', permission_mode: 'default', ...over,
+    }, cwd);
+
+    it('reads the policy from FORTYTWO_ROOT, holds with deny, then freezes the session', () => {
+      const dir = newProject();
+      const sub = join(dir, 'pkg');
+      mkdirSync(sub);
+      const env = { FORTYTWO_ROOT: dir, FORTYTWO_RUN_ID: 'run_h' };
+
+      const held = hook(codexEvt({}, sub), sub, env, ['--runtime', 'codex']);
+      expect(held.permissionDecision).toBe('deny');
+      expect(held.permissionDecisionReason).toMatch(/^HELD - \[external\]/);
+      const recs = readFileSync(join(dir, '.gate', 'approvals.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      expect(recs).toHaveLength(1);
+      expect(recs[0]).toMatchObject({ runtime: 'codex', root: dir, cwd: sub, run_id: 'run_h', turn_id: 'turn_h', permission_mode: 'default' });
+
+      const frozen = hook(codexEvt({ tool_name: 'Read', tool_input: {}, tool_use_id: 'call_2' }, sub), sub, env, ['--runtime=codex']);
+      expect(frozen.permissionDecision).toBe('deny');
+      expect(frozen.permissionDecisionReason).toMatch(/^Session is waiting for the owner's decision on #/);
+    });
+
+    it.each([['--runtime', 'bogus'], ['--runtime=bogus'], ['--runtime'], ['--runtime='], ['--runtime=codex', '--runtime=claude']])('denies with %s', (...args) => {
+      const dir = newProject();
+      const d = hook(evt({ tool_name: 'Read', session_id: 's', tool_use_id: 'c' }, dir), dir, {}, args);
+      expect(d.permissionDecision).toBe('deny');
+      expect(d.permissionDecisionReason).toMatch(/--runtime/);
+    });
+
+    it('without --runtime the same external event still defers', () => {
+      const dir = newProject();
+      expect(hook(codexEvt({}, dir), dir).permissionDecision).toBe('defer');
+    });
   });
 });
