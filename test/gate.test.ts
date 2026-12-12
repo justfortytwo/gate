@@ -244,18 +244,18 @@ outside_project = true
       expect(patchTargets('***  Update File:x.txt')).toEqual(['x.txt']);
       expect(patchTargets('***\tUpdate File:\t y.txt \t')).toEqual(['y.txt']);
       expect(patchTargets('*** Update File: cr.txt\r')).toEqual(['cr.txt']);
-      expect(patchTargets('*** Add File: a.txt\r*** Add File: b.txt')).toEqual(expect.arrayContaining(['a.txt', 'b.txt']));
+      expect(patchTargets('*** Add File: a.txt\r*** Add File: b.txt')).toEqual(['a.txt', 'b.txt', 'a.txt\r*** Add File: b.txt']);
       expect(patchTargets('*** Add File: a.txt\u2028*** Add File: b.txt\u2029*** Add File: c.txt'))
-        .toEqual(expect.arrayContaining(['a.txt', 'b.txt', 'c.txt']));
+        .toEqual(['a.txt', 'b.txt', 'c.txt', 'a.txt\u2028*** Add File: b.txt\u2029*** Add File: c.txt']);
       expect(patchTargets('\u0085*** Update File: nel.txt\u0085')).toEqual(['nel.txt']);
-      expect(patchTargets('*** Add File: a.txt\u0085*** Add File: b.txt')).toEqual(expect.arrayContaining(['a.txt', 'b.txt']));
-      expect(patchTargets('*** Update File: x\u2028/../.env')).toEqual(expect.arrayContaining(['x', 'x\u2028/../.env']));
+      expect(patchTargets('*** Add File: a.txt\u0085*** Add File: b.txt')).toEqual(['a.txt', 'b.txt', 'a.txt\u0085*** Add File: b.txt']);
+      expect(patchTargets('*** Update File: x\u2028/../.env')).toEqual(['x', 'x\u2028/../.env']);
       expect(patchTargets('*** Delete File: old.txt\n*** Move to: new.txt')).toEqual(['old.txt', 'new.txt']);
     });
     it('patchTargets splits on every line separator and tolerates any whitespace', () => {
-      expect(patchTargets('*** Add File: ok\v*** Add File: .env')).toEqual(expect.arrayContaining(['ok', '.env']));
+      expect(patchTargets('*** Add File: ok\v*** Add File: .env')).toEqual(['ok', '.env', 'ok\v*** Add File: .env']);
       for (const sep of ['\f', '\u001c', '\u001d', '\u001e']) {
-        expect(patchTargets(`*** Add File: ok${sep}*** Add File: .env`)).toEqual(expect.arrayContaining(['ok', '.env']));
+        expect(patchTargets(`*** Add File: ok${sep}*** Add File: .env`)).toEqual(['ok', '.env', `ok${sep}*** Add File: .env`]);
       }
       expect(patchTargets('*** Update File: .env')).toEqual(['.env']);
       expect(patchTargets('***\u00a0Update\u00a0File\u00a0:\u00a0.env')).toEqual(['.env']);
@@ -263,7 +263,7 @@ outside_project = true
     });
     it('patchTargets keeps a path holding \\v or \\f whole in the LF-only reading', () => {
       for (const sep of ['\v', '\f', '\u001c', '\u001d', '\u001e']) {
-        expect(patchTargets(`*** Update File: x${sep}/../.env`)).toEqual(expect.arrayContaining(['x', `x${sep}/../.env`]));
+        expect(patchTargets(`*** Update File: x${sep}/../.env`)).toEqual(['x', `x${sep}/../.env`]);
         expect(classify(g, 'apply_patch', { command: `*** Update File: x${sep}/../.env` }, '/proj')).toBe('irreversible');
       }
     });
@@ -435,9 +435,12 @@ describe('decide — claude approval identity', () => {
   });
 
   it('stages without identity when the input cannot be hashed', async () => {
-    // The in-memory store keeps the payload as an object; JSONL could not serialize it either way.
-    const d = await decide(m, { ...ext(), toolInput: { to: 'x', n: 1n as unknown as number } }, { store });
+    // A function value cannot be hashed (identity throws) but JSON.stringify drops it, so the record is written.
+    const d = await decide(m, { ...ext(), toolInput: { to: 'x', f: (() => 1) as unknown as string } }, { store: jstore });
     expect(d.permission).toBe('defer');
+    const rec = await jstore.getByToolUseId('tu_id');
+    expect(rec).toMatchObject({ runtime: 'claude', status: 'pending', payload: { to: 'x' } });
+    expect(rec).not.toHaveProperty('identity');
   });
 });
 
