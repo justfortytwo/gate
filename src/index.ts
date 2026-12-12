@@ -4,6 +4,7 @@
 //   - the capability manifest + classifier + defer/allow/deny engine  (./gate)
 //   - the fail-closed bash allowlist                                   (./bash-allowlist)
 //   - the durable one-shot approval store contract + stock impls       (./approval-store)
+//   - the approval identity hash (./identity); the Codex holds helper is the ./holds subpath
 //   - the content-trust policy engine                                  (./policy)
 //
 // CONTRACT: POLICY_SCHEMA_VERSION is the version of the `policySchema` contract —
@@ -18,6 +19,7 @@ export const POLICY_SCHEMA_VERSION = 1;
 export {
   decide,
   classify,
+  patchTargets,
   loadManifest,
   parseManifest,
   parseToml,
@@ -40,8 +42,15 @@ export type { CliOptions } from './cli.js';
 export {
   JsonlApprovalStore,
   approvalsPath,
+  isHoldStore,
+  PENDING_TTL_MS,
+  APPROVED_TTL_MS,
 } from './approval-store.js';
 export type {
+  HoldStore,
+  StageHoldInput,
+  StageHoldResult,
+  HoldMatch,
   ApprovalStore,
   AuditLogger,
   AuditEntry,
@@ -51,6 +60,10 @@ export type {
 } from './approval-store.js';
 export { FileLockTimeoutError } from './file-lock.js';
 export type { FileLockOptions } from './file-lock.js';
+
+// --- approval identity (what an approval covers: one identical call) ---
+export { approvalIdentity, canonicalJson } from './identity.js';
+export type { GateRuntime, IdentityFields } from './identity.js';
 
 // --- bash allowlist ---
 export {

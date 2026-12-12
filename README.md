@@ -1,6 +1,7 @@
 # @justfortytwo/gate
 
-A standalone, agent-agnostic **PreToolUse safety gate** for Claude Code.
+A standalone, agent-agnostic **PreToolUse safety gate** for Claude Code and
+Codex CLI.
 
 It is the piece that decides, *before any tool runs*, whether a call is safe to
 auto-run, must be **deferred for a one-shot human approval**, or should be
@@ -16,11 +17,12 @@ It is built from three independent parts you can use together or à la carte:
    explicitly allowlist (anchored, chaining-safe globs in a JSONL file) fast-path.
    **Deny always wins**: a dangerous command (`git push`, `rm -rf`, `curl --data`,
    `sudo`, …) can never be laundered past the gate by a broad allowlist glob.
-3. **A PreToolUse hook** — reads the Claude Code hook event on stdin and emits the
-   permission decision on stdout.
+3. **A PreToolUse hook** — reads the hook event of Claude Code or Codex CLI on
+   stdin and emits the permission decision on stdout.
 
-No database, no network, no agent-specific code. It runs as a Claude Code plugin,
-a hook wired by hand, or a plain library.
+No database, no network, no agent-specific policy. It runs as a Claude Code
+plugin, a hook wired by hand on either runtime, or a plain library. Claude Code
+is covered first below; the [Codex](#codex) section lists what differs there.
 
 ## Why
 
@@ -99,6 +101,9 @@ once the approval is recorded). The gate emits the decision; it cannot itself st
 a host that ignores `defer`. Approvals are cleared out of band via the bundled
 `fortytwo-gate` CLI (see below).
 
+On Claude Code the plugin or settings hook needs no flag. The same hook also
+serves Codex when started with `--runtime codex` (see [Codex](#codex)).
+
 ### How an approval flows
 
 1. The agent calls an `external`/`irreversible` tool. The gate **defers** and
@@ -109,6 +114,18 @@ a host that ignores `defer`. Approvals are cleared out of band via the bundled
 3. The agent re-fires the same call. The gate **consumes the one-shot exactly
    once** and allows it; any later re-fire is denied.
 
+An approval covers the identical call only. The re-fired call is matched by
+`tool_use_id` and must also agree with the staged call on runtime, project root,
+session id, tool name, tool input, effective working directory and permission mode;
+a retry that differs in any of them is denied and the approval stays unused. Holds
+staged by 1.0.x carry no such identity and behave as before.
+
+Holds expire on both runtimes: a pending one after 24 hours, an approved one that
+is not used within 10 minutes (`PENDING_TTL_MS`, `APPROVED_TTL_MS`). Expiry runs
+whenever the store is read or written, so even `fortytwo-gate list` may rewrite
+the file, and each process measures the TTLs with its own clock. A pending approval
+staged by 1.0.x expires after 24 hours too.
+
 ## Clearing approvals — the `fortytwo-gate` CLI
 
 When the gate defers a call it stages a one-shot in the approvals store
@@ -116,7 +133,8 @@ When the gate defers a call it stages a one-shot in the approvals store
 lets you clear it standalone — no host required:
 
 ```sh
-fortytwo-gate list                   # what's waiting: status, tier, tool_use_id, target
+fortytwo-gate list                   # status, tier, tool_use_id, target; [codex] marks a Codex hold,
+                                     # (expired: <reason>) an expired one
 fortytwo-gate approve <tool_use_id>  # allow it once (the agent's next re-fire consumes it)
 fortytwo-gate deny <tool_use_id>     # block it
 ```
@@ -128,9 +146,167 @@ resolved store path so a mismatch is obvious; set `GATE_APPROVALS` to an absolut
 path to remove the ambiguity. With the package installed, invoke it as `fortytwo-gate`
 (or `npx @justfortytwo/gate`).
 
-`approve`/`deny` only act on a **pending** call — an already-consumed (executed) or
-denied one-shot is immutable, so an approval can never be resurrected into a second
-run.
+`approve`/`deny` only act on a **pending** call — an already-consumed (executed),
+denied or expired one-shot is immutable, so an approval can never be resurrected
+into a second run.
+
+## Codex
+
+Codex CLI runs the same hook, with these differences. The policy files do not move:
+`.claude/policy/capabilities.toml`, `rules/bash-allowlist.jsonl` and
+`.gate/approvals.jsonl` are used on both runtimes.
+
+### Wire the hook
+
+Put this in the project's `.codex/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "FORTYTWO_ROOT=/abs/path/to/project fortytwo-gate-hook --runtime codex" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`--runtime codex` is required. Without it the hook behaves as on Claude Code and
+can emit `defer`, which Codex does not support. The project root comes from
+`CLAUDE_PROJECT_DIR` or `FORTYTWO_ROOT`; on Codex it must be an absolute path. If
+neither is set, or the value is relative, the hook denies every call. It never
+falls back to the call's working directory, because on Codex the agent chooses
+that directory.
+
+### A held call freezes the session
+
+Codex has no `defer`. A call that needs approval is denied and staged as a hold,
+and the session is then **frozen**: every later tool call of that session, even a
+harmless one, is denied without staging anything. The freeze lasts while the hold
+is unresolved, that is until the owner denies it, until the approved call is run
+again and consumed, or until the hold expires. A session has at most one
+unresolved hold. Claude Code sessions are never frozen: a deferred call ends the
+run there.
+
+Freeze denials are reported to the audit logger only. The shipped hook has no
+audit log file, so nothing is written for them.
+
+### What an approval covers
+
+One call that is identical in runtime, project root, session id, tool name, tool
+input, effective working directory and permission mode (the seven fields hashed by
+`approvalIdentity`). A retried call that differs in any of them is denied, and the
+approval stays unused.
+
+Clear holds with `fortytwo-gate list|approve|deny` (run it from the project root),
+or with the `holds` helper below.
+
+### Expiry
+
+A pending hold expires after 24 hours; an approved hold not used within 10 minutes
+expires. See "How an approval flows" for how and when expiry runs. An expired hold
+cannot be approved and no longer freezes the session.
+
+### What the gate does not see
+
+Hosted tools such as web search are not hookable on Codex, so the gate never sees
+them. Keep `web_search = "disabled"` in the Codex configuration unless you accept
+ungated web search.
+
+`apply_patch` run through the shell (`apply_patch <<EOF` via `Bash`) is only as
+guarded as the `[bash]` patterns and the allowlist.
+
+### Trust the hook, or the gate is off
+
+Codex silently skips a project hook that is not trusted, or whose definition
+changed since it was trusted. Any edit to `.codex/hooks.json` therefore needs the
+hook trusted again, and until then no call is gated. `@justfortytwo/gate/holds`
+can ask Codex (`codex app-server`, `hooks/list`):
+
+```ts
+import { gateHookTrust, assertGateHookTrusted } from '@justfortytwo/gate/holds';
+
+const report = await gateHookTrust('/abs/path/to/project');
+// report.status: 'trusted' | 'untrusted' | 'missing'
+await assertGateHookTrusted('/abs/path/to/project', { requirePresent: true });
+// throws GateHookUntrustedError unless trusted; 'missing' also throws with requirePresent
+```
+
+Anything that cannot be confirmed (Codex does not answer, the reply is malformed,
+a hook file cannot be read) counts as `untrusted`, or makes the call reject.
+
+### File edits and `apply_patch`
+
+Codex edits files with `apply_patch`. The gate classifies it as an edit and reads
+the target paths from the file markers in the patch text. A patch that touches a
+guarded path is `irreversible`; a patch that names no file is at least `external`.
+
+A manifest written for 1.0.x has no `apply_patch` entry, so the call falls to
+`default_tier` (usually `external`) and every Codex file edit is held. Add
+`"apply_patch" = "internal"` next to `Write` and `Edit` in `[tiers]`; the example
+manifest has it.
+
+### Built-in guard
+
+On both runtimes, independent of the manifest, an edit (`Write`, `Edit`,
+`NotebookEdit` or `apply_patch`) whose target is under `<root>/.gate/` or
+`<root>/.codex/` is `irreversible` and always needs approval. That protects the
+approvals and the hook wiring. Targets are resolved the way the operating system
+resolves them (symbolic links, including dangling ones, `..` and letter case), on
+a best-effort basis. A `GATE_APPROVALS` path outside `.gate/` is not covered:
+list it under `[guard]`.
+
+### The `holds` helper
+
+`@justfortytwo/gate/holds` is for the service that starts the agent. It only needs
+the approval store; the project root locates it.
+
+| Export | Purpose |
+| --- | --- |
+| `watchTurn(target, ctx, opts?)` | Poll the store during a turn; on the first pending hold of the run (by `runId`, else `sessionId`) call `target.interrupt()` once and stop. Returns `{ stop() }`. |
+| `withHeld(result, ctx)` | Add `held` to a run result: the pending hold of this turn on Codex, or the runtime's `nativeHeld` enriched from the store on Claude. |
+| `decideHold(ctx, held, status, by?)` | Record `'approved'` or `'denied'` for the held call. Returns `false` when nothing pending matched. |
+| `decisionPrompt(held, status)` | The text to resume the agent with after a decision. |
+| `expireHold(ctx, held, reason)` | End one unresolved hold with a reason. |
+| `expireSessionHolds(ctx, reason)` | End every unresolved hold of `ctx.sessionId`; returns the count. |
+| `RUN_ID_ENV`, `newRunId()` | `FORTYTWO_RUN_ID`, the environment variable that tags a one-shot run. A fresh `codex exec` has no session id until it ends, so tag it with a run id and the hook records it on every hold it stages. |
+| `gateHookTrust`, `assertGateHookTrusted` | See above. |
+
+```ts
+import {
+  watchTurn, withHeld, decideHold, decisionPrompt, newRunId, RUN_ID_ENV,
+} from '@justfortytwo/gate/holds';
+
+const ctx = { root: '/abs/path/to/project', runtime: 'codex' as const, runId: newRunId() };
+
+// Start Codex with { FORTYTWO_ROOT: ctx.root, [RUN_ID_ENV]: ctx.runId } in its environment.
+const watch = watchTurn(turn, ctx);          // `turn` has interrupt(); a hold ends the turn
+const result = await withHeld(await turn.finished(), ctx);
+watch.stop();
+
+if (result.held) {
+  // Show the owner result.held.name and result.held.detail.
+  // Never approve when result.held.detailCut is true: detail does not show the whole input.
+  await decideHold(ctx, result.held, 'approved', 'owner');
+  const resume = decisionPrompt(result.held, 'approved'); // send this text as the next turn
+}
+```
+
+`Held.detail` is the Bash command, or the compact JSON of the input, cut at 600
+characters with `detailCut` set.
+
+## Upgrading from 1.0.x
+
+- Holds now expire: pending after 24 hours (including pending approvals written by
+  1.0.x), approved but unused after 10 minutes.
+- Edits under `.gate/` and `.codex/` are always `irreversible`, on both runtimes.
+- On Claude Code a retried call must also match the staged call's identity.
+- On Codex, add `"apply_patch" = "internal"` to `[tiers]` of an existing manifest,
+  or every file edit is held.
 
 ## Use as a library
 
@@ -200,9 +376,11 @@ A small TOML file (see `examples/capabilities.toml`):
 - `[guard].outside_project = true` — editing any path outside the project root is
   `irreversible` too (user-level settings, other repositories). Off unless set.
 
-The guard covers the file-writing tools (`Write`, `Edit`, `NotebookEdit`). A path
-is checked as written and with symbolic links resolved, without regard to letter
-case, and a relative path is resolved from the session's current directory.
+The guard covers the file-writing tools (`Write`, `Edit`, `NotebookEdit`) and,
+on Codex, `apply_patch`. A path is checked as written and with symbolic links
+resolved, without regard to letter case, and a relative path is resolved from the
+session's current directory. `.gate/` and `.codex/` are guarded without any entry
+(see [Built-in guard](#built-in-guard)).
 
 ## Bash allowlist format
 

@@ -22,7 +22,10 @@ const USAGE = `usage: fortytwo-gate <command>
   deny <tool_use_id>      deny a deferred call`;
 
 function fmt(r: PendingApproval): string {
-  return `${r.status.padEnd(8)} ${r.tier.padEnd(12)} ${r.tool_use_id}  ${r.tool} -> ${r.target}`;
+  let line = `${r.status.padEnd(8)} ${r.tier.padEnd(12)} ${r.tool_use_id}  ${r.tool} -> ${r.target}`;
+  if (r.runtime === 'codex') line += ' [codex]';
+  if (r.status === 'expired' && r.expired_reason) line += ` (expired: ${r.expired_reason})`;
+  return line;
 }
 
 export async function runCli(argv: string[], opts: CliOptions): Promise<number> {

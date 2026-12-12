@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { InMemoryApprovalStore, type ApprovalStore } from '../src/index.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { InMemoryApprovalStore, JsonlApprovalStore, PENDING_TTL_MS, type ApprovalStore } from '../src/index.js';
 import { runCli } from '../src/cli.js';
 
 async function staged(): Promise<ApprovalStore> {
@@ -75,5 +78,70 @@ describe('runCli', () => {
     const code = await runCli(['list'], { store: boom, out: sink().write, err: err.write });
     expect(code).toBe(1);
     expect(err.text()).toMatch(/error/i);
+  });
+
+  describe('records with runtime and expiry', () => {
+    const holdInput = (n: number, runtime: 'codex' | 'claude') => ({
+      tool: 'Bash', target: `cmd=run ${n}`, payload: { command: `run ${n}` }, tier: 'external',
+      tool_use_id: `tu_h${n}`, session_id: `s${n}`, runtime, root: '/p', cwd: '/p', identity: `sha256:${n}`,
+    });
+
+    function fileStore(clock: () => number) {
+      const dir = mkdtempSync(join(tmpdir(), 'gate-cli-'));
+      return { store: new JsonlApprovalStore(join(dir, 'a.jsonl'), {}, clock), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+    }
+
+    it('list marks a Codex hold with [codex] after the target', async () => {
+      const { store, cleanup } = fileStore(() => Date.now());
+      try {
+        await store.stageHold(holdInput(1, 'codex'));
+        const out = sink();
+        expect(await runCli(['list'], { store, out: out.write })).toBe(0);
+        expect(out.text()).toBe('pending  external     tu_h1  Bash -> cmd=run 1 [codex]');
+      } finally { cleanup(); }
+    });
+
+    it('list shows (expired: timeout) for a hold that timed out, after [codex]', async () => {
+      let now = Date.now();
+      const { store, cleanup } = fileStore(() => now);
+      try {
+        await store.stageHold(holdInput(1, 'codex'));
+        now += PENDING_TTL_MS + 1;
+        const out = sink();
+        expect(await runCli(['list'], { store, out: out.write })).toBe(0);
+        expect(out.text()).toBe('expired  external     tu_h1  Bash -> cmd=run 1 [codex] (expired: timeout)');
+      } finally { cleanup(); }
+    });
+
+    it('list shows (expired: <reason>) without [codex] for a Claude record', async () => {
+      const { store, cleanup } = fileStore(() => Date.now());
+      try {
+        await store.addPending(holdInput(2, 'claude'));
+        await store.expire('tu_h2', 'session_ended');
+        const out = sink();
+        await runCli(['list'], { store, out: out.write });
+        expect(out.text()).toBe('expired  external     tu_h2  Bash -> cmd=run 2 (expired: session_ended)');
+      } finally { cleanup(); }
+    });
+
+    it('list prints a 1.0.x record (no runtime, no expiry) exactly as before', async () => {
+      const store = await staged();
+      const out = sink();
+      await runCli(['list'], { store, out: out.write });
+      expect(out.text()).toBe('pending  external     tu_1  mcp__messaging__send -> to=x');
+    });
+
+    it('approve of an expired hold exits 1 and leaves it expired', async () => {
+      let now = Date.now();
+      const { store, cleanup } = fileStore(() => now);
+      try {
+        await store.stageHold(holdInput(1, 'codex'));
+        now += PENDING_TTL_MS + 1;
+        const err = sink();
+        const code = await runCli(['approve', 'tu_h1'], { store, out: sink().write, err: err.write });
+        expect(code).toBe(1);
+        expect((await store.getByToolUseId('tu_h1'))!.status).toBe('expired');
+      } finally { cleanup(); }
+    });
   });
 });

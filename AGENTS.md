@@ -2,9 +2,9 @@
 
 ## Project Structure & Module Organization
 
-`@justfortytwo/gate` is a standalone, agent-agnostic PreToolUse safety gate. TypeScript sources live in `src/`: `gate.ts` handles capability decisions, `policy.ts` handles content trust, and `approval-store.ts` manages one-shot approvals. `bash-allowlist.ts` validates command permissions; `gate-hook.ts`, `cli.ts`, and `cli-bin.ts` provide executable entry points. Public exports belong in `src/index.ts`.
+`@justfortytwo/gate` is a standalone, agent-agnostic PreToolUse safety gate for Claude Code and Codex CLI. TypeScript sources live in `src/`: `gate.ts` handles capability decisions (including the Codex branch, where a held call is denied and the session frozen), `policy.ts` handles content trust, and `approval-store.ts` manages one-shot approvals and holds. `identity.ts` hashes what an approval covers (one identical call). `holds.ts` is the helper for services that run an agent (the `@justfortytwo/gate/holds` subpath, not re-exported from `index.ts`), and `codex-trust.ts` checks whether Codex trusts the gate hook. `bash-allowlist.ts` validates command permissions; `gate-hook.ts`, `cli.ts`, and `cli-bin.ts` provide executable entry points. Public exports belong in `src/index.ts`.
 
-Tests live in `test/`. Example TOML policies and JSONL allowlists live in `examples/`; plugin wiring lives in `hooks/` and `.claude-plugin/`. Generated JavaScript, declarations, and source maps go into ignored `dist/`.
+Tests live in `test/`; `test/global-setup.ts` compiles `src/` to `dist/` once per Vitest run, so test files that spawn the built hook or CLI must not build themselves. Example TOML policies and JSONL allowlists live in `examples/`; plugin wiring lives in `hooks/` and `.claude-plugin/`. Generated JavaScript, declarations, and source maps go into ignored `dist/`.
 
 ## Build, Test, and Development Commands
 
