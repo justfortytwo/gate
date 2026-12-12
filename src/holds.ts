@@ -203,3 +203,6 @@ export function decisionPrompt(held: Held, status: 'approved' | 'denied'): strin
   const what = held.detail === '' ? held.name : `${held.name} ${held.detail}`;
   return `[Owner approved: ${what}. Run it again exactly as before.]`;
 }
+
+export { gateHookTrust, assertGateHookTrusted, GateHookUntrustedError } from './codex-trust.js';
+export type { GateHookTrust, GateHookReport } from './codex-trust.js';
