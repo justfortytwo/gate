@@ -385,12 +385,13 @@ const BUILTIN_GUARD_DIRS = ['.gate/', '.codex/'];
  * links resolved, case-insensitively (a guard on ".env" must hold ".ENV" on
  * macOS/Windows; on a case-sensitive filesystem this only over-guards).
  */
-function guarded(m: Manifest, target: string, root: string, toolCwd: string): boolean {
+function guarded(m: Manifest, target: string, root: string, toolCwd: string, rawToolCwd: string): boolean {
   const abs = isAbsolute(target) ? resolve(target) : resolve(toolCwd, target);
   const realRoot = realish(root);
   const realAbs = realish(abs);
-  // Where the OS would actually write: '..' after a link follows the link.
-  const osAbs = osResolve(target, toolCwd);
+  // Where the OS would actually write: '..' after a link follows the link, in the
+  // tool cwd as written as well as in the target.
+  const osAbs = osResolve(target, rawToolCwd);
   // A path that cannot be placed (link loop, unexpected error) fails closed.
   if (realRoot === undefined || realAbs === undefined || osAbs === undefined) return true;
   // A superset check: guarded if the path as written, with links resolved, or as
@@ -431,15 +432,19 @@ export function classify(
   //    against the project root.
   const root = resolve(cwd ?? '.');
   const base = toolCwd ? resolve(toolCwd) : root;
+  // The tool cwd as written (a relative one placed under the root), not normalized:
+  // `out/link/..` is the parent of the link's target, which resolve() would miss.
+  const rawBase = toolCwd ? (isAbsolute(toolCwd) ? toolCwd : `${root}${sep}${toolCwd}`) : root;
+  const isGuarded = (t: string): boolean => guarded(m, t, root, base, rawBase);
   if (EDIT_TOOLS.has(toolName)) {
-    if (editTargets(toolInput).some((t) => guarded(m, t, root, base))) return 'irreversible';
+    if (editTargets(toolInput).some(isGuarded)) return 'irreversible';
   }
   //    Codex edits through `apply_patch`; every file section is an edit target.
   //    A patch naming no target cannot be checked, so it is held at external.
   if (toolName === 'apply_patch') {
     const patch = toolInput['command'];
     const targets = typeof patch === 'string' ? patchTargets(patch) : [];
-    if (targets.some((t) => guarded(m, t, root, base))) return 'irreversible';
+    if (targets.some(isGuarded)) return 'irreversible';
     const manifestTier = m.tiers.get(toolName) ?? m.defaultTier;
     return targets.length === 0 && RANK[manifestTier] < RANK.external ? 'external' : manifestTier;
   }

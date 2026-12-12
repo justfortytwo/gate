@@ -370,6 +370,28 @@ files = [".env"]
         expect(classify(g, 'Write', { file_path: 'file.txt' }, base)).toBe('internal');
       } finally { done(); }
     });
+    it('resolves a tool cwd holding .. after a link like the OS does', () => {
+      try {
+        const root = join(base, 'proj');
+        mkdirSync(join(root, 'src'), { recursive: true });
+        mkdirSync(join(root, '.gate'));
+        mkdirSync(join(base, 'out'));
+        symlinkSync(join(root, 'src'), join(base, 'out', 'L'));
+        // Built as a string: resolve()/join() would collapse the '..' as text.
+        const cwd = `${base}/out/L/..`;
+        expect(classify(g, 'Write', { file_path: '.gate/approvals.jsonl' }, root, cwd)).toBe('irreversible');
+        expect(classify(g, 'apply_patch', { command: '*** Add File: .gate/approvals.jsonl' }, root, cwd)).toBe('irreversible');
+        mkdirSync(join(root, 'out'));
+        symlinkSync(join(root, 'src'), join(root, 'out', 'L'));
+        expect(classify(g, 'Write', { file_path: '.gate/approvals.jsonl' }, root, 'out/L/..')).toBe('irreversible');
+      } finally { done(); }
+    });
+    it('leaves a harmless .. in the tool cwd at the manifest tier', () => {
+      try {
+        expect(classify(g, 'Write', { file_path: 'notes/a.md' }, base, `${base}/sub/..`)).toBe('internal');
+        expect(classify(g, 'Write', { file_path: 'notes/a.md' }, base, 'sub/..')).toBe('internal');
+      } finally { done(); }
+    });
     it('guards an apply_patch naming such a path', () => {
       try {
         expect(classify(g, 'apply_patch', { command: '*** Begin Patch\n*** Add File: deep/L/../.gate/approvals.jsonl\n+{}\n*** End Patch' }, base))
