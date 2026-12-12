@@ -204,11 +204,12 @@ outside_project = true
       expect(patchTargets('***  Update File:x.txt')).toEqual(['x.txt']);
       expect(patchTargets('***\tUpdate File:\t y.txt \t')).toEqual(['y.txt']);
       expect(patchTargets('*** Update File: cr.txt\r')).toEqual(['cr.txt']);
-      expect(patchTargets('*** Add File: a.txt\r*** Add File: b.txt')).toEqual(['a.txt', 'b.txt']);
+      expect(patchTargets('*** Add File: a.txt\r*** Add File: b.txt')).toEqual(expect.arrayContaining(['a.txt', 'b.txt']));
       expect(patchTargets('*** Add File: a.txt\u2028*** Add File: b.txt\u2029*** Add File: c.txt'))
-        .toEqual(['a.txt', 'b.txt', 'c.txt']);
+        .toEqual(expect.arrayContaining(['a.txt', 'b.txt', 'c.txt']));
       expect(patchTargets('\u0085*** Update File: nel.txt\u0085')).toEqual(['nel.txt']);
-      expect(patchTargets('*** Add File: a.txt\u0085*** Add File: b.txt')).toEqual(['a.txt', 'b.txt']);
+      expect(patchTargets('*** Add File: a.txt\u0085*** Add File: b.txt')).toEqual(expect.arrayContaining(['a.txt', 'b.txt']));
+      expect(patchTargets('*** Update File: x\u2028/../.env')).toEqual(expect.arrayContaining(['x', 'x\u2028/../.env']));
       expect(patchTargets('*** Delete File: old.txt\n*** Move to: new.txt')).toEqual(['old.txt', 'new.txt']);
     });
     it('guards an indented, odd-case or CR-separated marker', () => {
@@ -216,6 +217,9 @@ outside_project = true
       expect(classify(g, 'apply_patch', patch('*** update file: .env'), '/proj')).toBe('irreversible');
       expect(classify(g, 'apply_patch', { command: '*** Add File: ok.txt\r*** Add File: .env' }, '/proj')).toBe('irreversible');
       expect(classify(g, 'apply_patch', { command: '*** Add File: ok.txt\u2028*** Add File: .env' }, '/proj')).toBe('irreversible');
+    });
+    it('guards a path that contains a line separator, checked whole', () => {
+      expect(classify(g, 'apply_patch', patch('*** Update File: x\u2028/../.env'), '/proj')).toBe('irreversible');
     });
     it('uses the manifest tier for an unguarded patch', () => {
       expect(classify(g, 'apply_patch', patch('*** Update File: src/a.ts', '@@', '-a', '+b'), '/proj')).toBe('internal');

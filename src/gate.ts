@@ -192,21 +192,25 @@ function editTargets(toolInput: Record<string, unknown>): string[] {
 // A file marker as a patch applier may read it: `***`, a keyword, a colon, a path.
 // Whitespace around and inside the header is tolerated and the keyword is
 // case-insensitive; tolerating more than any applier does only over-guards.
-const PATCH_MARKER = /^\*\*\*[ \t]*(?:(?:add|update|delete)[ \t]+file|move[ \t]+to)[ \t]*:(.*)$/i;
+const PATCH_MARKER = /^\*\*\*[ \t]*(?:(?:add|update|delete)[ \t]+file|move[ \t]+to)[ \t]*:([\s\S]*)$/i;
 
 /**
  * Paths named by a Codex `apply_patch` body, in order: the path of every line
  * whose trimmed text is an `*** Add File:`, `*** Update File:`, `*** Delete File:`
- * or `*** Move to:` header. Lines split on CRLF, CR, LF and the Unicode line and
- * paragraph separators. A marker with an empty path names nothing. Matching is
- * line-based and does not require a well-formed patch: a content line mistaken
+ * or `*** Move to:` header. Lines split on CRLF, CR, LF, NEL and the Unicode line and
+ * paragraph separators, and again on LF alone (so a path holding a separator is checked whole). A marker with an empty path names nothing.
+ * Matching is line-based and does not require a well-formed patch: a content line mistaken
  * for a marker only over-guards.
  */
 export function patchTargets(patch: string): string[] {
   const out: string[] = [];
-  for (const raw of patch.split(/\r\n|[\r\n\u2028\u2029]/)) {
-    const path = PATCH_MARKER.exec(raw.trim())?.[1]?.trim();
-    if (path) out.push(path);
+  // Both splits: the broad one catches markers an applier might see on lines it
+  // breaks differently; the LF-only one keeps a path that contains a separator whole.
+  for (const split of [/\r\n|[\r\n\u0085\u2028\u2029]/, /\r?\n/]) {
+    for (const raw of patch.split(split)) {
+      const path = PATCH_MARKER.exec(raw.trim())?.[1]?.trim();
+      if (path && !out.includes(path)) out.push(path);
+    }
   }
   return out;
 }
