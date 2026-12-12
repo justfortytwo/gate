@@ -212,6 +212,26 @@ outside_project = true
       expect(patchTargets('*** Update File: x\u2028/../.env')).toEqual(expect.arrayContaining(['x', 'x\u2028/../.env']));
       expect(patchTargets('*** Delete File: old.txt\n*** Move to: new.txt')).toEqual(['old.txt', 'new.txt']);
     });
+    it('patchTargets splits on every line separator and tolerates any whitespace', () => {
+      expect(patchTargets('*** Add File: ok\v*** Add File: .env')).toEqual(expect.arrayContaining(['ok', '.env']));
+      for (const sep of ['\f', '\u001c', '\u001d', '\u001e']) {
+        expect(patchTargets(`*** Add File: ok${sep}*** Add File: .env`)).toEqual(expect.arrayContaining(['ok', '.env']));
+      }
+      expect(patchTargets('*** Update File: .env')).toEqual(['.env']);
+      expect(patchTargets('***\u00a0Update\u00a0File\u00a0:\u00a0.env')).toEqual(['.env']);
+      expect(patchTargets('***\u3000Add\u2003File\ufeff:\u2002.env')).toEqual(['.env']);
+    });
+    it('patchTargets returns a quoted path both quoted and unquoted', () => {
+      expect(patchTargets('*** Update File: ".env"')).toEqual(['".env"', '.env']);
+      expect(patchTargets("*** Update File: '.env'")).toEqual(["'.env'", '.env']);
+      expect(patchTargets('*** Update File: ".env\'')).toEqual(['".env\'']);
+    });
+    it('guards .env reached through a vertical tab, odd whitespace or quotes', () => {
+      expect(classify(g, 'apply_patch', { command: '*** Add File: ok\v*** Add File: .env' }, '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', { command: '*** Update File: .env' }, '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', { command: '***\u00a0Update File\u00a0:\u00a0.env' }, '/proj')).toBe('irreversible');
+      expect(classify(g, 'apply_patch', { command: '*** Update File: ".env"' }, '/proj')).toBe('irreversible');
+    });
     it('guards an indented, odd-case or CR-separated marker', () => {
       expect(classify(g, 'apply_patch', patch('  *** Update File: .env'), '/proj')).toBe('irreversible');
       expect(classify(g, 'apply_patch', patch('*** update file: .env'), '/proj')).toBe('irreversible');
