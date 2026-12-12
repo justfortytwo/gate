@@ -23,7 +23,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./gate-hook": "./dist/gate-hook.js"
+    "./gate-hook": "./dist/gate-hook.js",
+    "./holds": {
+      "types": "./dist/holds.d.ts",
+      "import": "./dist/holds.js"
+    }
   },
   "bin": {
     "fortytwo-gate-hook": "./dist/gate-hook.js",
