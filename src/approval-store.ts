@@ -272,6 +272,11 @@ export class InMemoryApprovalStore implements ApprovalStore {
  * read-modify-write, so a one-shot is consumed exactly once and a decision never
  * overwrites a record staged meanwhile. A lock that cannot be taken in time throws
  * FileLockTimeoutError (the hook turns that into a deny).
+ *
+ * Every operation first sweeps expired holds (see PENDING_TTL_MS, APPROVED_TTL_MS),
+ * so even a read (`list`, `getByToolUseId`) may rewrite the file when it expires a
+ * record. TTLs are measured with the clock of whichever process runs the operation,
+ * against timestamps written with the clocks of the processes that wrote them.
  */
 export class JsonlApprovalStore implements HoldStore {
   constructor(
@@ -378,37 +383,40 @@ export class JsonlApprovalStore implements HoldStore {
   }
 
   /**
-   * Stage a new record under the lock, unless `frozenBy` finds a blocker among the
-   * swept rows. The record is appended, or the file rewritten when the sweep changed
-   * something. Id and timestamps are taken inside the lock, so created_at follows
-   * the order records were staged in.
+   * Add a new pending record to `rows` already read and swept under the lock: append
+   * it, or rewrite the file when the sweep changed something. Id and timestamps are
+   * taken here, inside the lock, so created_at follows the order records were staged in.
    */
-  private stage(input: AddPendingInput, frozenBy?: (rows: PendingApproval[]) => PendingApproval | undefined): StageHoldResult {
+  private insert(rows: PendingApproval[], swept: boolean, input: AddPendingInput): PendingApproval {
+    const now = this.clock();
+    const row = newRecord(input, nextId(now), new Date(now).toISOString());
+    if (swept) this.writeAll([...rows, row]);
+    else this.append(row);
+    return row;
+  }
+
+  /** Stage a Claude record. A Codex hold must go through stageHold, which enforces the session freeze. */
+  async addPending(input: AddPendingInput): Promise<string> {
+    if (input.runtime === 'codex') throw new TypeError('addPending: codex holds are staged with stageHold');
     return this.locked(() => {
       const rows = this.readAll();
-      const swept = this.sweep(rows);
-      const blocker = frozenBy?.(rows);
-      if (blocker) {
-        if (swept) this.writeAll(rows);
-        return { staged: false, frozenBy: blocker };
-      }
-      const now = this.clock();
-      const hold = newRecord(input, nextId(now), new Date(now).toISOString());
-      if (swept) this.writeAll([...rows, hold]);
-      else this.append(hold);
-      return { staged: true, hold };
+      return this.insert(rows, this.sweep(rows), input).id;
     });
   }
 
-  async addPending(input: AddPendingInput): Promise<string> {
-    const res = this.stage(input);
-    if (!res.staged) throw new Error('unreachable: addPending never freezes');
-    return res.hold.id;
-  }
-
   async stageHold(input: StageHoldInput): Promise<StageHoldResult> {
-    if (input.runtime !== 'codex') return this.stage(input);
-    return this.stage(input, (rows) => rows.find((r) => r.runtime === 'codex' && r.session_id === input.session_id && isUnresolved(r)));
+    return this.locked(() => {
+      const rows = this.readAll();
+      const swept = this.sweep(rows);
+      const frozenBy = input.runtime === 'codex'
+        ? rows.find((r) => r.runtime === 'codex' && r.session_id === input.session_id && isUnresolved(r))
+        : undefined;
+      if (frozenBy) {
+        if (swept) this.writeAll(rows);
+        return { staged: false, frozenBy };
+      }
+      return { staged: true, hold: this.insert(rows, swept, input) };
+    });
   }
 
   async getByToolUseId(toolUseId: string): Promise<PendingApproval | undefined> {

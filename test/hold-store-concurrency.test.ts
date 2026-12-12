@@ -56,19 +56,25 @@ describe('holds across processes', () => {
     expect((await store.getByToolUseId('tu_1'))!.status).toBe('executed');
   }, 60_000);
 
-  it('a decision racing stageHold of other sessions loses no record', async () => {
+  it('decisions racing stageHold of other sessions lose no record', async () => {
     const file = tmpFile();
     const store = new JsonlApprovalStore(file);
-    await store.stageHold({ tool: 'Bash', target: 't', payload: {}, tier: 'external', tool_use_id: 'tu_0', runtime: 'codex', session_id: 's0', root: '/r', cwd: '/r', identity: 'id_0' });
+    for (let i = 0; i < 20; i++) {
+      await store.stageHold({ tool: 'Bash', target: 't', payload: {}, tier: 'external', tool_use_id: `tu_d${i}`, runtime: 'codex', session_id: `dec_${i}`, root: '/r', cwd: '/r', identity: `id_d${i}` });
+    }
 
     await Promise.all([
       ...Array.from({ length: 20 }, (_, i) => child(file, `console.log((await store.stageHold(hold({ tool_use_id: 'tu_s${i}', session_id: 'sess_${i}' }))).staged);`)),
-      child(file, `for (let i = 0; i < 20; i++) { await store.setDecisionByToolUseId('tu_0', 'approved'); await store.list(); }`),
-    ]);
+      ...Array.from({ length: 20 }, (_, i) => child(file, `console.log(await store.setDecisionByToolUseId('tu_d${i}', '${i % 2 ? 'denied' : 'approved'}'));`)),
+    ]).then((out) => expect(out.every((r) => r === 'true')).toBe(true));
 
     const rows = await store.list();
-    expect(rows).toHaveLength(21);
-    expect(new Set(rows.map((r) => r.id)).size).toBe(21);
-    expect((await store.getByToolUseId('tu_0'))!.status).toBe('approved');
+    expect(rows).toHaveLength(40);
+    expect(new Set(rows.map((r) => r.id)).size).toBe(40);
+    const status = Object.fromEntries(rows.map((r) => [r.tool_use_id, r.status]));
+    for (let i = 0; i < 20; i++) {
+      expect(status[`tu_d${i}`]).toBe(i % 2 ? 'denied' : 'approved');
+      expect(status[`tu_s${i}`]).toBe('pending');
+    }
   }, 60_000);
 });

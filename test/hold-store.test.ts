@@ -122,6 +122,22 @@ describe('JsonlApprovalStore — stageHold', () => {
   });
 });
 
+describe('JsonlApprovalStore — addPending', () => {
+  it('refuses a codex record: codex holds are staged only through stageHold', async () => {
+    const { file, store } = setup();
+    await store.stageHold(hold());
+    await expect(store.addPending({ ...hold({ tool_use_id: 'tu_2' }) })).rejects.toBeInstanceOf(TypeError);
+    expect(lines(file)).toHaveLength(1);
+  });
+
+  it('still stages claude-shaped and explicit claude records', async () => {
+    const { store } = setup();
+    await store.addPending({ tool: 'X', target: 't', payload: {}, tier: 'external', tool_use_id: 'tu_a' });
+    await store.addPending({ tool: 'X', target: 't', payload: {}, tier: 'external', tool_use_id: 'tu_b', runtime: 'claude' });
+    expect((await store.list()).map((r) => r.tool_use_id)).toEqual(['tu_a', 'tu_b']);
+  });
+});
+
 describe('JsonlApprovalStore — consumeMatching', () => {
   it('consumes the approved hold with that identity exactly once', async () => {
     const { store } = setup();
@@ -183,6 +199,45 @@ describe('JsonlApprovalStore — expiry sweep', () => {
     clock.now = T0 + APPROVED_TTL_MS + 1;
     expect(await store.consumeMatching('id_1')).toBe(false);
     expect(await store.getByToolUseId('tu_1')).toMatchObject({ status: 'expired', expired_reason: 'approval_unused' });
+  });
+
+  it('a pending hold is still unresolved at exactly PENDING_TTL_MS and expired at +1 ms', async () => {
+    const { store, clock } = setup();
+    await store.stageHold(hold());
+    clock.now = T0 + PENDING_TTL_MS;
+    expect((await store.getByToolUseId('tu_1'))!.status).toBe('pending');
+    clock.now += 1;
+    expect(await store.getByToolUseId('tu_1')).toMatchObject({ status: 'expired', expired_reason: 'timeout' });
+  });
+
+  it('an approved hold is still consumable at exactly APPROVED_TTL_MS and expired at +1 ms', async () => {
+    const a = setup();
+    await a.store.stageHold(hold());
+    await a.store.setDecisionByToolUseId('tu_1', 'approved');
+    a.clock.now = T0 + APPROVED_TTL_MS;
+    expect(await a.store.consumeMatching('id_1')).toBe(true);
+
+    const b = setup();
+    await b.store.stageHold(hold());
+    await b.store.setDecisionByToolUseId('tu_1', 'approved');
+    b.clock.now = T0 + APPROVED_TTL_MS + 1;
+    expect(await b.store.markExecutedByToolUseId('tu_1')).toBe(false);
+    expect(await b.store.getByToolUseId('tu_1')).toMatchObject({ status: 'expired', expired_reason: 'approval_unused' });
+  });
+
+  it('an unparseable timestamp counts as stale: the record expires and cannot be approved or consumed', async () => {
+    const { file, store } = setup();
+    const ts = new Date(T0).toISOString();
+    const base = { tool: 'X', target: 't', payload: {}, tier: 'external', session_id: 's1', runtime: 'codex', updated_at: ts };
+    writeFileSync(file, [
+      { ...base, id: 'pa_p', tool_use_id: 'tu_p', identity: 'id_p', status: 'pending', created_at: 'garbage' },
+      { ...base, id: 'pa_a', tool_use_id: 'tu_a', identity: 'id_a', status: 'approved', created_at: ts, decided_at: 'garbage' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+    expect(await store.setDecisionByToolUseId('tu_p', 'approved')).toBe(false);
+    expect(await store.consumeMatching('id_a')).toBe(false);
+    expect(await store.markExecutedByToolUseId('tu_a')).toBe(false);
+    expect(await store.getByToolUseId('tu_p')).toMatchObject({ status: 'expired', expired_reason: 'timeout' });
+    expect(await store.getByToolUseId('tu_a')).toMatchObject({ status: 'expired', expired_reason: 'approval_unused' });
   });
 
   it('an approved record without decided_at (1.0.x) never expires by time', async () => {
