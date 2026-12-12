@@ -222,6 +222,12 @@ outside_project = true
       expect(patchTargets('***\u00a0Update\u00a0File\u00a0:\u00a0.env')).toEqual(['.env']);
       expect(patchTargets('***\u3000Add\u2003File\ufeff:\u2002.env')).toEqual(['.env']);
     });
+    it('patchTargets keeps a path holding \\v or \\f whole in the LF-only reading', () => {
+      for (const sep of ['\v', '\f', '\u001c', '\u001d', '\u001e']) {
+        expect(patchTargets(`*** Update File: x${sep}/../.env`)).toEqual(expect.arrayContaining(['x', `x${sep}/../.env`]));
+        expect(classify(g, 'apply_patch', { command: `*** Update File: x${sep}/../.env` }, '/proj')).toBe('irreversible');
+      }
+    });
     it('patchTargets returns a quoted path both quoted and unquoted', () => {
       expect(patchTargets('*** Update File: ".env"')).toEqual(['".env"', '.env']);
       expect(patchTargets("*** Update File: '.env'")).toEqual(["'.env'", '.env']);
