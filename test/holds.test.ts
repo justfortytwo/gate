@@ -51,7 +51,10 @@ async function until(cond: () => boolean, ms = 2000): Promise<void> {
 }
 
 function held(over: Partial<Held> = {}): Held {
-  return { id: 'pa_1', toolUseId: 'tu_1', name: 'Bash', input: { command: 'ls' }, detail: 'ls', detailCut: false, status: 'pending', ...over };
+  return {
+    id: 'pa_1', toolUseId: 'tu_1', name: 'Bash', input: { command: 'ls' }, detail: 'ls', detailCut: false,
+    cwd: null, permissionMode: null, status: 'pending', ...over,
+  };
 }
 
 describe('newRunId', () => {
@@ -301,7 +304,9 @@ describe('withHeld', () => {
   it('Claude: no store record gives id "" and no status', async () => {
     const { ctx } = setup();
     const out = await withHeld({ nativeHeld: { id: 'x', name: 'Write', input: { path: 'a' } } }, { ...ctx, runtime: 'claude' });
-    expect(out.held).toEqual({ id: '', toolUseId: 'x', name: 'Write', input: { path: 'a' }, detail: '{"path":"a"}', detailCut: false });
+    expect(out.held).toEqual({
+      id: '', toolUseId: 'x', name: 'Write', input: { path: 'a' }, detail: '{"path":"a"}', detailCut: false, cwd: null, permissionMode: null,
+    });
     expect(out.held).not.toHaveProperty('status');
   });
 
@@ -310,7 +315,9 @@ describe('withHeld', () => {
     const broken = Object.create(ctx.store as object) as HoldStore;
     broken.getByToolUseId = async () => { throw new Error('lock'); };
     const out = await withHeld({ nativeHeld: { id: 'x', name: 'Bash', input: { command: 'ls' } } }, { ...ctx, runtime: 'claude', store: broken });
-    expect(out.held).toEqual({ id: '', toolUseId: 'x', name: 'Bash', input: { command: 'ls' }, detail: 'ls', detailCut: false });
+    expect(out.held).toEqual({
+      id: '', toolUseId: 'x', name: 'Bash', input: { command: 'ls' }, detail: 'ls', detailCut: false, cwd: null, permissionMode: null,
+    });
   });
 
   it('Claude without nativeHeld returns no held', async () => {
@@ -325,6 +332,27 @@ describe('withHeld', () => {
     const out = await withHeld({ sessionId: 's1', turnId: 't1' }, { root: ctx.root, runtime: 'codex', store, since: clock.now });
     expect(out.held).toMatchObject({ toolUseId: 'tu_1', name: 'Bash', input: { command: 'rm -rf build' }, detail: 'rm -rf build', status: 'pending' });
     expect(out.held?.id).toMatch(/^pa_/);
+  });
+
+  it('Codex: exposes the working directory and permission mode of the held call', async () => {
+    const { store, clock, ctx } = setup();
+    await store.stageHold(hold({ cwd: '/repo/sub', permission_mode: 'default' }));
+    const out = await withHeld({ sessionId: 's1' }, { ...ctx, since: clock.now });
+    expect(out.held).toMatchObject({ cwd: '/repo/sub', permissionMode: 'default', detail: 'rm -rf build' });
+  });
+
+  it('Claude: cwd and permission mode come from the store record, null when it has none', async () => {
+    const { store, ctx } = setup();
+    await store.addPending({
+      tool: 'Bash', target: 't', payload: { command: 'ls' }, tier: 'external', tool_use_id: 'tu_c', session_id: 's1',
+      runtime: 'claude', root: '/repo', cwd: '/repo/sub', permission_mode: 'acceptEdits',
+    });
+    await store.addPending({ tool: 'Bash', target: 't', payload: { command: 'ls' }, tier: 'external', tool_use_id: 'tu_old', session_id: 's1' });
+    const c = { ...ctx, runtime: 'claude' as const };
+    const withFields = await withHeld({ nativeHeld: { id: 'tu_c', name: 'Bash', input: { command: 'ls' } } }, c);
+    expect(withFields.held).toMatchObject({ cwd: '/repo/sub', permissionMode: 'acceptEdits' });
+    const old = await withHeld({ nativeHeld: { id: 'tu_old', name: 'Bash', input: { command: 'ls' } } }, c);
+    expect(old.held).toMatchObject({ cwd: null, permissionMode: null });
   });
 
   it('Codex: ctx.runId wins over the session', async () => {

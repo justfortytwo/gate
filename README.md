@@ -311,7 +311,8 @@ const result = await withHeld(await turn.finished(), ctx);
 watch.stop();
 
 if (result.held) {
-  // Show the owner result.held.name and result.held.detail.
+  // Show the owner result.held.name and result.held.detail, and result.held.cwd
+  // when it is set and differs from the project root (the directory it runs in).
   // Never approve when result.held.detailCut is true: detail does not show the whole input.
   await decideHold(ctx, result.held, 'approved', 'owner');
   const resume = decisionPrompt(result.held, 'approved'); // send this text as the next turn
@@ -319,7 +320,9 @@ if (result.held) {
 ```
 
 `Held.detail` is the Bash command, or the compact JSON of the input, cut at 600
-characters with `detailCut` set.
+characters with `detailCut` set. `Held.cwd` and `Held.permissionMode` come from the
+staged record (null when unknown); show `cwd` to the owner when it is set and differs
+from the project root, because on Codex an approval covers the call in that directory.
 
 ## Upgrading from 1.0.x
 

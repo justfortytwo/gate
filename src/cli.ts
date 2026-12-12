@@ -23,6 +23,8 @@ const USAGE = `usage: fortytwo-gate <command>
 
 function fmt(r: PendingApproval): string {
   let line = `${r.status.padEnd(8)} ${r.tier.padEnd(12)} ${r.tool_use_id}  ${r.tool} -> ${r.target}`;
+  // The directory the call runs in, when it is not the project root (on Codex the agent chooses it).
+  if (r.cwd && r.cwd !== r.root) line += ` (in ${r.cwd})`;
   if (r.runtime === 'codex') line += ' [codex]';
   if (r.status === 'expired' && r.expired_reason) line += ` (expired: ${r.expired_reason})`;
   return line;

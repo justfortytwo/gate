@@ -43,6 +43,14 @@ export interface Held {
   detail: string;
   /** True when `detail` was cut: it does not show the whole input. */
   detailCut: boolean;
+  /**
+   * The directory the call runs in, from the staged record; null when unknown. On
+   * Codex it is chosen by the agent and is part of what an approval covers: show it
+   * to the owner when it differs from the project root.
+   */
+  cwd: string | null;
+  /** The permission mode reported with the call, from the staged record; null when unknown. */
+  permissionMode: string | null;
   /** Undefined when the store has no record. */
   status?: ApprovalStatus;
 }
@@ -73,9 +81,17 @@ function describeInput(name: string, input: Record<string, unknown>): { detail: 
   return { detail: `${text.slice(0, DETAIL_MAX)}… (cut)`, detailCut: true };
 }
 
+/** Where the held call runs, from its record; records staged by 1.0.x have neither field. */
+function placeOf(row: PendingApproval): { cwd: string | null; permissionMode: string | null } {
+  return { cwd: row.cwd ?? null, permissionMode: row.permission_mode ?? null };
+}
+
 function fromRecord(row: PendingApproval): Held {
   const input = row.payload;
-  return { id: row.id, toolUseId: row.tool_use_id, name: row.tool, input, ...describeInput(row.tool, input), status: row.status };
+  return {
+    id: row.id, toolUseId: row.tool_use_id, name: row.tool, input, ...describeInput(row.tool, input),
+    ...placeOf(row), status: row.status,
+  };
 }
 
 /**
@@ -162,10 +178,13 @@ export async function withHeld<R extends {
 }>(result: R, ctx: HoldContext & { since?: number }): Promise<R & { held?: Held }> {
   const native = result.nativeHeld;
   if (native) {
-    const base: Held = { id: '', toolUseId: native.id, name: native.name, input: native.input, ...describeInput(native.name, native.input) };
+    const base: Held = {
+      id: '', toolUseId: native.id, name: native.name, input: native.input, ...describeInput(native.name, native.input),
+      cwd: null, permissionMode: null,
+    };
     try {
       const row = await storeOf(ctx).getByToolUseId(native.id);
-      if (row) return { ...result, held: { ...base, id: row.id, status: row.status } };
+      if (row) return { ...result, held: { ...base, id: row.id, ...placeOf(row), status: row.status } };
     } catch {
       // The runtime's own report stands on its own.
     }

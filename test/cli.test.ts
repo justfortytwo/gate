@@ -101,6 +101,22 @@ describe('runCli', () => {
       } finally { cleanup(); }
     });
 
+    it('list shows (in <cwd>) before [codex] when the cwd differs from the root', async () => {
+      const { store, cleanup } = fileStore(() => Date.now());
+      try {
+        await store.stageHold({ ...holdInput(1, 'codex'), cwd: '/p/sub' });
+        await store.addPending({ ...holdInput(2, 'claude'), cwd: '/p/other' });
+        await store.addPending({ tool: 'Bash', target: 'cmd=old', payload: {}, tier: 'external', tool_use_id: 'tu_old' });
+        const out = sink();
+        expect(await runCli(['list'], { store, out: out.write })).toBe(0);
+        expect(out.text()).toBe([
+          'pending  external     tu_h1  Bash -> cmd=run 1 (in /p/sub) [codex]',
+          'pending  external     tu_h2  Bash -> cmd=run 2 (in /p/other)',
+          'pending  external     tu_old  Bash -> cmd=old',
+        ].join('\n'));
+      } finally { cleanup(); }
+    });
+
     it('list shows (expired: timeout) for a hold that timed out, after [codex]', async () => {
       let now = Date.now();
       const { store, cleanup } = fileStore(() => now);
