@@ -14,16 +14,32 @@ export interface IdentityFields {
 }
 
 function normalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalize);
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) out[key] = normalize(v);
-    }
-    return out;
+  if (value === null) return null;
+  switch (typeof value) {
+    case 'string':
+    case 'number':
+    case 'boolean':
+      return value;
+    case 'object':
+      break;
+    default:
+      throw new TypeError(`canonicalJson: unsupported ${typeof value} value`);
   }
-  return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : normalize(item)));
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError('canonicalJson: only plain objects and arrays are supported');
+  }
+  const record = value as Record<string, unknown>;
+  // fromEntries defines own properties, so an own "__proto__" key is preserved.
+  return Object.fromEntries(
+    Object.keys(record)
+      .sort()
+      .filter((key) => record[key] !== undefined)
+      .map((key) => [key, normalize(record[key])]),
+  );
 }
 
 /** Object keys sorted at every depth, arrays in order, no whitespace. */
