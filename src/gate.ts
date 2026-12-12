@@ -287,40 +287,55 @@ function components(p: string): string[] {
 
 interface Walked {
   path: string;
-  /** Every component exists on disk (so `path` is a real, link-free path). */
-  complete: boolean;
+  /** How many trailing components of `path` do not exist (directories a write would create). */
+  missing: number;
+  /** The last existing component is a directory (meaningless while `missing` > 0). */
+  isDir: boolean;
 }
 
 /**
  * Walk `comps` from the real directory `start` the way the OS does: `.` is
- * skipped, `..` goes to the parent of the real directory reached so far, and a
- * symbolic link is replaced by its target, walked the same way (relative to the
- * real directory reached so far; an absolute target restarts at its root). At the
- * first missing component the rest is appended as text (a `..` there is applied as
- * text: nothing on disk to follow). Existing components take their on-disk letter
- * case from the native realpath. Undefined on a link loop or past MAX_LINK_HOPS.
- * Throws on any error other than a missing component.
+ * skipped, `..` goes to the parent of the directory reached so far, and a symbolic
+ * link is replaced by its target, walked the same way (relative to the real
+ * directory reached so far; an absolute target restarts at its root). A missing
+ * component is taken as a directory a write would create there: the walk goes on
+ * below it without lookups (everything below is missing too), and a `..` climbing
+ * back out lands on a real directory where lookups resume. Existing components
+ * take their on-disk letter case from the native realpath. Undefined when the path
+ * cannot be placed: a link loop, more than MAX_LINK_HOPS links, or a regular file
+ * used as a directory (the OS refuses that path). Throws on any other error.
  */
 function walk(start: string, comps: string[], hops: { n: number }): Walked | undefined {
   let cur = start;
-  for (let i = 0; i < comps.length; i++) {
-    const c = comps[i]!;
+  let missing = 0;
+  let isDir = true;
+  for (const c of comps) {
+    if (missing === 0 && !isDir) return undefined; // e.g. `file.txt/..` or `file.txt/x`
     if (c === '.') continue;
     if (c === '..') {
       cur = dirname(cur);
+      if (missing > 0) missing -= 1;
+      else isDir = true;
       continue;
     }
     const next = join(cur, c);
-    let isLink: boolean;
-    try {
-      isLink = lstatSync(next).isSymbolicLink();
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return { path: resolve(next, ...comps.slice(i + 1)), complete: false };
-      throw e;
+    if (missing > 0) {
+      cur = next;
+      missing += 1;
+      continue;
     }
-    if (!isLink) {
+    let st;
+    try {
+      st = lstatSync(next);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      cur = next;
+      missing = 1;
+      continue;
+    }
+    if (!st.isSymbolicLink()) {
       cur = realpathSync.native(next);
+      isDir = st.isDirectory();
       continue;
     }
     hops.n += 1;
@@ -328,10 +343,9 @@ function walk(start: string, comps: string[], hops: { n: number }): Walked | und
     const target = readlinkSync(next);
     const linked = walk(isAbsolute(target) ? parse(target).root : cur, components(target), hops);
     if (linked === undefined) return undefined;
-    if (!linked.complete) return { path: resolve(linked.path, ...comps.slice(i + 1)), complete: false };
-    cur = linked.path;
+    ({ path: cur, missing, isDir } = linked);
   }
-  return { path: cur, complete: true };
+  return { path: cur, missing, isDir };
 }
 
 /**

@@ -346,6 +346,30 @@ files = [".env"]
         expect(classify(g, 'Write', { file_path: 'deep/L/../x/a.ts' }, base)).toBe('internal');
       } finally { done(); }
     });
+    it('keeps walking after a missing component (missing/../deep/L/../.gate)', () => {
+      try {
+        expect(classify(g, 'Write', { file_path: 'missing/../deep/L/../.gate/approvals.jsonl' }, base)).toBe('irreversible');
+        mkdirSync(join(base, '.codex'));
+        expect(classify(g, 'Write', { file_path: 'missing/a/../../.codex/hooks.json' }, base)).toBe('irreversible');
+        expect(classify(g, 'apply_patch', { command: '*** Begin Patch\n*** Add File: missing/../deep/L/../.gate/approvals.jsonl\n+{}\n*** End Patch' }, base))
+          .toBe('irreversible');
+      } finally { done(); }
+    });
+    it('leaves harmless paths through missing components at the manifest tier', () => {
+      try {
+        expect(classify(g, 'Write', { file_path: 'new/dir/file.txt' }, base)).toBe('internal');
+        expect(classify(g, 'Write', { file_path: 'missing/../src/a.ts' }, base)).toBe('internal');
+        expect(classify(g, 'Write', { file_path: 'missing/a/../b/c.txt' }, base)).toBe('internal');
+      } finally { done(); }
+    });
+    it('guards a path that uses a regular file as a directory', () => {
+      try {
+        writeFileSync(join(base, 'file.txt'), 'x');
+        expect(classify(g, 'Write', { file_path: 'file.txt/../.gate/x' }, base)).toBe('irreversible');
+        expect(classify(g, 'Write', { file_path: 'file.txt/inner.txt' }, base)).toBe('irreversible');
+        expect(classify(g, 'Write', { file_path: 'file.txt' }, base)).toBe('internal');
+      } finally { done(); }
+    });
     it('guards an apply_patch naming such a path', () => {
       try {
         expect(classify(g, 'apply_patch', { command: '*** Begin Patch\n*** Add File: deep/L/../.gate/approvals.jsonl\n+{}\n*** End Patch' }, base))
