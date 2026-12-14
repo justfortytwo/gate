@@ -125,6 +125,20 @@ describe('gate-hook (subprocess)', () => {
       session_id: 'sess_h', turn_id: 'turn_h', permission_mode: 'default', ...over,
     }, cwd);
 
+    // Codex reports a hook that prints an explicit allow as failed (seen on Codex
+    // 0.177.4); a hook that prints nothing and exits 0 completes and the call runs.
+    it('prints nothing and exits 0 when the call is allowed', () => {
+      const dir = newProject();
+      const r = spawnSync(process.execPath, [HOOK, '--runtime', 'codex'], {
+        input: JSON.stringify(codexEvt({ tool_name: 'Read', tool_input: {} }, dir)),
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...BASE_ENV, FORTYTWO_ROOT: dir },
+      });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('');
+    });
+
     it('reads the policy from FORTYTWO_ROOT, holds with deny, then freezes the session', () => {
       const dir = newProject();
       const sub = join(dir, 'pkg');

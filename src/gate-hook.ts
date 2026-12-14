@@ -10,7 +10,7 @@
 // hook; default claude. Any other value, or the flag without a value, denies every
 // call. Claude Code holds a call with `defer`; Codex has none, so with
 // --runtime codex a held call is denied and the session frozen (see decide), and
-// this hook never emits `defer`.
+// this hook never emits `defer`; an allowed call prints nothing there (exit 0).
 //
 // The project root, where the policy, the allowlist and the approvals live, is the
 // first of: CLAUDE_PROJECT_DIR (set by Claude Code for every hook), FORTYTWO_ROOT
@@ -42,7 +42,12 @@ import type { GateRuntime } from './identity.js';
 
 type Permission = Decision['permission'];
 
+// Codex reports a hook that prints an explicit allow as failed (seen on Codex
+// 0.177.4); printing nothing and exiting 0 is its allow. Set once --runtime is known.
+let silentAllow = false;
+
 function emit(permission: Permission, reason: string): void {
+  if (permission === 'allow' && silentAllow) return;
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -79,6 +84,7 @@ async function main(): Promise<void> {
     return;
   }
   const { runtime } = parsed;
+  silentAllow = runtime === 'codex';
 
   // Empty/garbage stdin (e.g. a non-gating event) -> allow.
   let evt: any = null;
